@@ -8,6 +8,11 @@ namespace Ryujinx.Graphics.Shader
     /// </summary>
     public interface IGpuAccessor : ILogger
     {
+        // A serialized callable program may use constant banks for its runtime
+        // descriptor arena, rather than the ordinary game-UBO address convention.
+        // Keep such global addresses in the checked flat address space.
+        bool QueryRawGlobalMemory() => false;
+
         // Fixed VS capture ABI used by the offline Metal geometry path.
         bool QueryGeometryInputFixed() => false;
 
@@ -48,6 +53,14 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
+        /// Words of a mesh shader's stage input (ISBERD modes 0x30 / 0x34 / 0x38) kept in its own shared memory (dm_stage_in) apart from stage_memory; 0 when it stays in stage_memory.
+        /// </summary>
+        int QueryAmpereStageInputWords()
+        {
+            return 0;
+        }
+
+        /// <summary>
         /// Gets a span of the specified memory location, containing shader code.
         /// </summary>
         /// <param name="address">GPU virtual address of the data</param>
@@ -84,6 +97,13 @@ namespace Ryujinx.Graphics.Shader
         /// <param name="isBuffer">Indicates if the texture is a buffer texture</param>
         /// <returns>Binding number</returns>
         SetBindingPair CreateTextureBinding(int count, bool isBuffer);
+
+        /// <summary>
+        /// Gets the binding number of an acceleration structure slot (NVN2 Ampere inline RayQuery).
+        /// </summary>
+        /// <param name="slot">Stage acceleration structure slot index</param>
+        /// <returns>Binding number</returns>
+        SetBindingPair CreateAccelerationStructureBinding(int slot) => new(0, 0);
 
         /// <summary>
         /// Gets the set index for an additional set, or -1 if there's no extra set available.
@@ -322,6 +342,14 @@ namespace Ryujinx.Graphics.Shader
         }
 
         /// <summary>
+        /// Queries host support for the full range of runtime per-texel gather offsets.
+        /// </summary>
+        bool QueryHostSupportsNonConstantTextureGatherOffsets()
+        {
+            return QueryHostSupportsNonConstantTextureOffset();
+        }
+
+        /// <summary>
         /// Queries host support scaled vertex formats, where a integer value is converted to floating-point.
         /// </summary>
         /// <returns>True if the host support scaled vertex formats, false otherwise</returns>
@@ -448,6 +476,17 @@ namespace Ryujinx.Graphics.Shader
         SamplerType QuerySamplerType(int handle, int cbufSlot = -1)
         {
             return SamplerType.Texture2D;
+        }
+
+        /// <summary>
+        /// nxnative: when a static TXQ handle has no known texture shape (neither answered by the host nor
+        /// uniquely typed by another instruction in the shader), returns the NVN c[2] texture/image slot
+        /// (combined 0..31, image 32..39, separate 128..255) to lower the query to per-slot descriptor
+        /// metadata (nvn_texq_&lt;slot&gt;), or -1 to keep a typed texture binding.
+        /// </summary>
+        int QueryTextureMetadataSlot(int handle, int cbufSlot = -1)
+        {
+            return -1;
         }
 
         /// <summary>

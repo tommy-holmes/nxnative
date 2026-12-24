@@ -5,13 +5,22 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-typedef struct { CGRect game, controls; BOOL separated, topSafeOnly; } DmLayout;
+typedef struct { CGRect game, controls; BOOL separated, topSafeOnly, customPicture; } DmLayout;
+
+// Rotation (DM_ROTATION, a launcher and in-game menu setting): auto, landscape or portrait. auto gives `automatic`: every orientation for the view controllers, so the app's own list
+// decides, and for the app (front_ios_app_orientations) its Info.plist list for the device: the phone's two landscapes, the iPad's four. landscape locks the two landscapes, portrait
+// upright (upside down too where the device has it: an iPad, not a Face ID iPhone)
+static inline UIInterfaceOrientationMask dm_rotation_mask(const char *_Nullable value, UIInterfaceOrientationMask automatic) {
+    if (value && !strcmp(value, "landscape")) return UIInterfaceOrientationMaskLandscape;
+    if (value && !strcmp(value, "portrait")) return UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown;
+    return automatic;
+}
 
 static inline UIEdgeInsets dm_game_safe_insets(CGRect bounds, UIEdgeInsets insets, BOOL duo) {
     return duo && bounds.size.height > bounds.size.width ? UIEdgeInsetsMake(insets.top, 0, 0, 0) : insets;
 }
 
-// The picture's width / height before the game's first present (front.h front_picture_shape gives the real one: a taller shape under DM_SCREEN_ASPECT, 1920x1344)
+// The picture's width / height before the game's first present (front.h front_picture_shape gives the layer's shape when a game sizes its vi layer)
 #define DM_PICTURE_16_9 (16.0 / 9.0)
 
 // The largest centered rectangle of the picture's shape (aspect = width / height) in b
@@ -47,7 +56,7 @@ static inline CGRect dm_horizontal_division(CGRect b, CGRect division) {
 }
 
 static inline DmLayout dm_layout(CGRect b, UIEdgeInsets insets, BOOL partiallyOpen, CGRect division, CGFloat aspect) {
-    DmLayout l = { dm_aspect_fit(b, aspect), b, NO, NO };
+    DmLayout l = { dm_aspect_fit(b, aspect), b, NO, NO, NO };
     if (CGRectIsEmpty(b)) return l;
     division = dm_horizontal_division(b, division);
     BOOL portrait = b.size.height > b.size.width;
@@ -64,7 +73,23 @@ static inline DmLayout dm_layout(CGRect b, UIEdgeInsets insets, BOOL partiallyOp
 }
 
 // The picture is on a TV (front_ios.m DmTVSceneDelegate): the controls take the whole view and no touch goes to the game's touch screen (the game is docked there).
-static inline DmLayout dm_layout_pad_only(CGRect b) { return (DmLayout){ CGRectZero, b, NO, NO }; }
+static inline DmLayout dm_layout_pad_only(CGRect b) { return (DmLayout){ CGRectZero, b, NO, NO, NO }; }
+
+// Custom landscape viewport (DM_VIEWPORT_CUSTOM): scales the fitted landscape picture to 60–100% and moves it within b by signed
+// fractions of the available travel on each axis (-1 left/top, 0 center, 1 right/bottom), keeping its aspect ratio and the overlay controls in place.
+// Portrait, tabletop/fold splits and TV pad-only layouts stay fitted.
+static inline DmLayout dm_layout_custom_picture(DmLayout l, CGRect b, CGFloat scale, CGFloat x, CGFloat y) {
+    if (l.separated || b.size.width <= b.size.height || CGRectIsEmpty(l.game)) return l;
+    scale = isfinite(scale) ? fmin(fmax(scale, 0.6), 1) : 1;
+    x = isfinite(x) ? fmin(fmax(x, -1), 1) : 0;
+    y = isfinite(y) ? fmin(fmax(y, -1), 1) : 0;
+    CGFloat w = l.game.size.width * scale, h = l.game.size.height * scale;
+    CGFloat left = CGRectGetMinX(b), top = CGRectGetMinY(b);
+    CGFloat freeX = fmax(b.size.width - w, 0), freeY = fmax(b.size.height - h, 0);
+    l.game = CGRectMake(left + freeX * (1 + x) / 2, top + freeY * (1 + y) / 2, w, h);
+    l.customPicture = YES;
+    return l;
+}
 
 // Fill covers the full view only in the overlay layout (landscape). A portrait or tabletop split keeps the picture fitted in its
 // area above the controls, where cropping a small picture would cost more than the bars.
@@ -80,8 +105,13 @@ static inline DmLayout dm_layout_stretch(DmLayout l, CGRect b) {
     return l;
 }
 
-// A point in the view as the game's touch screen sees it: normalized on the game rectangle, which with Fill is larger than the view,
-// so a touch on the visible part lands where that part of the picture is. Clamped to [0, 0.999].
+// Whether a touch at p can begin a game touch-screen contact: separated and custom-viewport layouts restrict starts to the picture rectangle
+// so touches in the surrounding control margin do not send clamped edge touches to the game.
+static inline BOOL dm_game_touch_begins(DmLayout l, CGPoint p) {
+    return !CGRectIsEmpty(l.game) && (!(l.separated || l.customPicture) || CGRectContainsPoint(l.game, p));
+}
+
+// A point in the view as the game's touch screen sees it: normalized on the game rectangle, which with Fill is larger than the view. Clamped to [0, 0.999].
 static inline CGPoint dm_game_touch_point(CGRect game, CGPoint p) {
     CGFloat w = game.size.width, h = game.size.height;
     if (w <= 0 || h <= 0) return CGPointZero;

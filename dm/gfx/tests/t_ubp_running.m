@@ -1,5 +1,8 @@
 // A partly covered uniform shadow while an earlier submission still runs: that submission's inline updates are known to the CPU, so they do not refuse the shadow (the pass would end for it); its other GPU writes do.
 // Splatoon Raiders updates 0x00..0x14 and 0x18..0x70 of its ink query block before each of about 150 queries a frame while the shader reads 0x00..0x70, and the page is updated again every frame
+#include <stdint.h>
+static uint64_t g_complete_after_copy;   // deterministic hook: advance g_done right after ubp_get copies memory, before um_overlay runs
+#define UBP_T_AFTER_COPY() do { if (g_complete_after_copy) { g_done = g_complete_after_copy; g_complete_after_copy = 0; } } while (0)
 #include "../nvn/nvn_mtl.m"
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -14,7 +17,7 @@ static uint8_t *mem;
 static uint64_t running;   // the fence of the submission that stays unfinished
 
 // What the open submission has queued goes into the running one
-static void commit_as_running(void) { gw_commit(running); g_nubd = 0; memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_wide = 0; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc); }
+static void commit_as_running(void) { gw_commit(running); ubd_pf_reset(); g_nubd = 0; g_ubd_ver++; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc); }
 static void update(uint64_t off, uint32_t value, uint64_t n) { uint32_t v[16]; for (int i = 0; i < 16; i++) v[i] = value; mtl_sub_update(v, (uint64_t)mem + off, n); }
 static const uint32_t *made_shadow(uint64_t off, uint64_t n) {
     uint64_t g; const uint8_t *c; if (!ubp_get((uint64_t)mem + off, (uint64_t)mem + off + n, &g, &c)) return NULL;
@@ -26,13 +29,12 @@ static void words(const uint32_t *got, const uint32_t *want, int n, const char *
 }
 
 int main(void) { @autoreleasepool {
-    setenv("DM_NVN_TBDR", "0", 1);
     mtl_init();
     mem = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     CHECK(mem != MAP_FAILED, "memory allocated"); if (mem == MAP_FAILED) return 1;
     mtl_pool_add(mem, LEN);
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
-    running = g_done + 1000;
+    running = g_done + 1000; g_fence = running;   // committed, as a running submission's fence is: g_done never passes g_fence, and objects deferred to g_fence + 1 (the open submission's update buffers) would be freed at once (defer_obj_at)
     memset(mem, 0x11, LEN);
 
     // The first case: every frame the same fields, with a hole (word 1) nothing updates
@@ -63,7 +65,7 @@ int main(void) { @autoreleasepool {
     commit_as_running();
 
     // Once it completes, memory holds the truth: what the CPU wrote after it is not overwritten by what was remembered
-    g_done = running; running += 1000;
+    g_done = running; running += 1000; g_fence = running;
     memset(mem, 0x22, LEN);
     update(0x48, 0xf2, 4);
     { const uint32_t want[] = {0x22222222, 0x22222222, 0xf2}; words(made_shadow(0x40, 12), want, 3, "a finished update is no longer laid over memory"); }
@@ -92,6 +94,103 @@ int main(void) { @autoreleasepool {
     for (int q = 0; q < 6200; q++) for (int k = 0; k < 7; k++) update(0x1c000 + 16 * k, (uint32_t)q, 4);
     CHECK(!g_pend_over, "a submission of 43,400 inline updates fits the pending list");
     { const uint32_t want[] = {6199}; words(made_shadow(0x1c000, 4), want, 1, "and a shadow in it shows the last one"); }
+    commit_as_running();
+
+    // A shadow of 512 bytes or more that a running submission's update is laid over (um_overlay) is copied here: queued to the copy thread it was waited for at once, on
+    // every such shadow (Ocarina of Time: half the replay thread's busy time in ubc_wait on one build). One without such bytes still goes to the copy thread
+    if (ubc_on()) {
+        update(0x1e010, 0xd5, 4); commit_as_running();
+        update(0x1e020, 0xd6, 4);
+        uint64_t h0 = ubc_head(); const uint32_t *got = made_shadow(0x1e000, 1024);
+        CHECK(got && ubc_head() == h0, "a large shadow with a running update over it queues no copy");
+        { const uint32_t want[] = {0x22222222, 0x22222222, 0x22222222, 0x22222222, 0xd5, 0x22222222, 0x22222222, 0x22222222, 0xd6}; words(got, want, 9, "and holds memory, the running update and the new one"); }
+        update(0x12020, 0xd7, 4);
+        h0 = ubc_head(); got = made_shadow(0x12000, 1024);
+        CHECK(got && ubc_head() > h0, "a large shadow without running updates still goes to the copy thread");
+        { const uint32_t want[] = {0x22222222, 0x22222222, 0x22222222, 0x22222222, 0x22222222, 0x22222222, 0x22222222, 0x22222222, 0xd7}; words(got, want, 9, "and holds memory and the new update"); }
+        commit_as_running();
+    }
+
+    // Completion landing between ubp_get's memory copy and um_overlay must not drop the running update (small and large shadows)
+    {
+        update(0x11000, 0xe5, 4); commit_as_running();
+        update(0x11008, 0xe6, 4);
+        g_complete_after_copy = running;
+        const uint32_t *got = made_shadow(0x11000, 12);
+        CHECK(g_done == running, "small shadow completion hook fired");
+        { const uint32_t want[] = {0xe5, 0x22222222, 0xe6}; words(got, want, 3, "small shadow keeps running update when fence completes after memcpy"); }
+        running = g_done + 1000; g_fence = running;
+        commit_as_running();
+
+        update(0x13010, 0xe7, 4); commit_as_running();
+        update(0x13020, 0xe8, 4);
+        g_complete_after_copy = running;
+        got = made_shadow(0x13000, 1024);
+        CHECK(g_done == running, "large shadow completion hook fired");
+        { const uint32_t want[] = {0x22222222, 0x22222222, 0x22222222, 0x22222222, 0xe7, 0x22222222, 0x22222222, 0x22222222, 0xe8}; words(got, want, 9, "large shadow keeps running update when fence completes after memcpy"); }
+        running = g_done + 1000; g_fence = running;
+        commit_as_running();
+    }
+
+    // ub_padded on a >= 512-byte short binding with a partial deferred update must wait for dm-ub-copy before reading ubp_get's shadow
+    if (ubc_on()) {
+        ubd_pf_reset(); g_nubd = 0; g_ubd_ver++; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc);
+        memset(mem + 0x10000, 0x33, 512);
+        update(0x10008, 0x77777777u, 4);
+        if (!g_cur_arena || g_cur_arena->used + 4096 > g_cur_arena->len) { id<MTLBuffer> tmp; arena_alloc(4096, &tmp); }
+        memset(g_cur_arena->cpu + g_cur_arena->used, 0xee, 4096);   // poison upcoming arena slots so an unwaited read sees 0xee
+        enum { STALL = 32 << 20 }; uint8_t *ss = malloc(STALL), *sd = malloc(STALL);
+        CHECK(ss && sd, "stall buffers allocated");
+        if (ss && sd) {
+            memset(ss, 0x5a, STALL);
+            ubc_push(sd, ss, STALL);   // keep dm-ub-copy busy behind this large copy
+            NvShader *sh = [NvShader new]; snprintf(sh->key, sizeof sh->key, "ub_padded_test");
+            p_bind_buf u = {.stage = 2, .index = 0, .addr = (uint64_t)mem + 0x10000, .size = 512};
+            id<MTLBuffer> pb = nil;
+            uint64_t gpu = ub_padded(sh, 2, 0, &u, 512, 1024, mem + 0x10000, &pb);
+            CHECK(pb && gpu >= pb.gpuAddress && gpu + 1024 <= pb.gpuAddress + pb.length, "ub_padded returned an arena slice");
+            if (pb) {
+                const uint32_t *got = (const uint32_t *)((const uint8_t *)pb.contents + (gpu - pb.gpuAddress));
+                int ok_body = 1, ok_pad = 1;
+                for (int i = 0; i < 128; i++) if (got[i] != (i == 2 ? 0x77777777u : 0x33333333u)) { ok_body = 0; break; }
+                for (int i = 128; i < 256; i++) if (got[i] != 0) { ok_pad = 0; break; }
+                CHECK(ok_body, "ub_padded waited for dm-ub-copy and copied memory plus deferred update");
+                CHECK(ok_pad, "ub_padded zero-padded the tail past the binding size");
+            }
+            ubc_wait(ubc_head());
+        }
+        free(ss); free(sd);
+        ubd_pf_reset(); g_nubd = 0; g_ubd_ver++; pend_reset(); memset(g_ubpc, 0, sizeof g_ubpc);
+    }
+
+    // A counter report of a running submission: the host writes its 16 bytes when the submission completes, so they refuse a shadow over them and nothing else on their page
+    // (Ori and the Will of the Wisps: two timestamp reports a frame in the page of its uniform blocks, issue #1660)
+    mtl_sub_counter((uint64_t)mem + 0x14000, 0); commit_as_running(); g_npost = 0;
+    update(0x14104, 0xc5, 4);
+    { const uint32_t want[] = {0x22222222, 0xc5}; words(made_shadow(0x14100, 8), want, 2, "a running report does not refuse a shadow beside it on its page"); }
+    update(0x14014, 0xc6, 4);
+    CHECK(!made_shadow(0x13ff8, 32), "a shadow over a running report's bytes is refused");
+    CHECK(g_ubp_why[5] > 0, "and counted as a report still to land");
+    commit_as_running();
+    // A samples-passed result (OP_REPORT_COUNTER notes it as the report above) refuses the same way
+    hw_note((uint64_t)mem + 0x15000); commit_as_running();
+    update(0x15014, 0xc7, 4);
+    CHECK(!made_shadow(0x15008, 16), "a shadow over a running samples-passed result is refused");
+    update(0x15204, 0xc8, 4);
+    CHECK(made_shadow(0x15200, 8) != NULL, "and one beside it on its page is not");
+    commit_as_running();
+    // More reports than the ring's free slots: they count by page as before, so nothing on their pages is read from memory too early
+    for (int i = 0; i < HW_N + 1; i++) hw_note((uint64_t)mem + 0x16000 + 16 * (uint64_t)(i % 64));
+    commit_as_running();
+    update(0x16804, 0xc9, 4);
+    CHECK(!made_shadow(0x16800, 8), "reports past the ring refuse their whole page");
+    commit_as_running();
+    // Once they have landed nothing refuses
+    g_done = running; running += 1000; g_fence = running;
+    update(0x14014, 0xca, 4);
+    CHECK(made_shadow(0x13ff8, 32) != NULL, "a landed report no longer refuses");
+    update(0x16804, 0xcb, 4);
+    CHECK(made_shadow(0x16800, 8) != NULL, "nor do landed reports past the ring");
     commit_as_running();
 
     pend_reset(); g_nubd = 0;

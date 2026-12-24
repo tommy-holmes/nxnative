@@ -1,6 +1,7 @@
 using Ryujinx.Graphics.Shader.Decoders;
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
 using Ryujinx.Graphics.Shader.Translation;
+using System;
 using System.Collections.Generic;
 using System.Numerics;
 using static Ryujinx.Graphics.Shader.Instructions.InstEmitAluHelper;
@@ -18,11 +19,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             x(AmpereOpcodes.Ipa, InstName.Ipa, AIpa, N);
             x(AmpereOpcodes.IpaIdx, InstName.Ipa, AIpa, N);
+            x(0x3ad, InstName.Ipa, ALdTram, N);
             x(AmpereOpcodes.Ald, InstName.Ald, AAld, N);
             x(AmpereOpcodes.Ast, InstName.Ast, AAst, N, writesRd: false);
+            x(0x920, InstName.Al2p, AAl2p, N);
 
             x(0x981, InstName.Ldg, ALdg, N);
             x(0x381, InstName.Ldg, ALdg, N);
+            x(0x8b8, InstName.Ldg, AUldg, N, uniform: true);
             x(0xf8c, InstName.Atoms, AAtoms, N);
             x(0x986, InstName.Stg, AStg, N, writesRd: false);
             x(0x386, InstName.Stg, AStg, N, writesRd: false);
@@ -47,6 +51,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             x(0x367, InstName.Tld, ATex, InstProps.Tex);
             x(0xf60, InstName.Tex, ATex, InstProps.Tex);
             x(0xf63, InstName.Tld4, ATex, InstProps.Tex);
+            x(0xf66, InstName.Tld, ATex, InstProps.Tex);
             x(0xf6c, InstName.Txd, ATex, InstProps.Tex);
             x(0xf69, InstName.Tmml, ATex, InstProps.Tex);
             x(0x36a, InstName.Tmml, ATex, InstProps.Tex);
@@ -54,14 +59,28 @@ namespace Ryujinx.Graphics.Shader.Instructions
             x(0xb63, InstName.Tld4, ATex, InstProps.Tex);
             x(0xb69, InstName.Tmml, ATex, InstProps.Tex);
             x(0xb6c, InstName.Txd, ATex, InstProps.Tex);
+            x(0x36d, InstName.Txd, ATex, InstProps.Tex);
             x(0xb6f, InstName.Txq, ATxq, InstProps.Tex);
             x(0x370, InstName.Txq, ATxq, InstProps.Tex);
+            x(0xf6f, InstName.Txq, ATxq, InstProps.Tex);
             x(0xb97, InstName.Suld, ASurface, N);
+            x(0xf97, InstName.Suld, ASurface, N);
             x(0xb99, InstName.Suld, ASurface, N);
             x(0xb9b, InstName.Sust, ASurface, N, writesRd: false);
+            x(0xf9b, InstName.Sust, ASurface, N, writesRd: false);
             x(0xb9d, InstName.Sust, ASurface, N, writesRd: false);
             x(0x593, InstName.Suatom, ASuatom, N);
+            x(0x595, InstName.Suatom, ASuatomCas, N);
             x(0x59f, InstName.Sured, ASured, N, writesRd: false);
+            // The same seven with the handle in a register (64..72) instead of a constant buffer word: each 0x1ff below its bound form (Mesa NAK encodes only these, its
+            // sm70_encode OpSuLd 0x998 / 0x99a, OpSuSt 0x99c / 0x99e, OpSuAtom 0x394 / 0x396 and 0x3a0), its other fields the bound form's (ASurfaceHandle)
+            x(0x998, InstName.Suld, ASurface, N);
+            x(0x99a, InstName.Suld, ASurface, N);
+            x(0x99c, InstName.Sust, ASurface, N, writesRd: false);
+            x(0x99e, InstName.Sust, ASurface, N, writesRd: false);
+            x(0x394, InstName.Suatom, ASuatom, N);
+            x(0x396, InstName.Suatom, ASuatomCas, N);
+            x(0x3a0, InstName.Sured, ASured, N, writesRd: false);
             x(0xb1d, InstName.Bar, ABar, N, writesRd: false);
         }
 
@@ -75,10 +94,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             AmpereOp x = new(context.CurrOp);
             int addr = x.Bits(64, 72) << 2;
 
-            if (x.Bits(76, 78) == 2)
-            {
-                throw AFail(context, "IPA at an offset");
-            }
+            // At an offset (location 2): the offset word is in the second source register (Mesa NAK's OpIpa, 32..40)
+            Operand at = x.Bits(76, 78) == 2 ? Register(x.Bits(32, 40), RegisterType.Gpr) : null;
 
             Operand idxAddress = null;
 
@@ -89,7 +106,38 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             IpaOp ipaOp = x.Bits(78, 80) == 1 ? IpaOp.Constant : IpaOp.Pass;
 
-            EmitIpa(context, idxAddress, addr, ipaOp, RegisterConsts.RegisterZeroIndex, false, x.Rd);
+            EmitIpa(context, idxAddress, addr, ipaOp, RegisterConsts.RegisterZeroIndex, false, x.Rd, at);
+        }
+
+        // LDTRAM Rd, a[addr] (0x3ad): a user attribute word as the triangle's vertices hold it, not interpolated (Mesa NAK's OpLdTram, which lowers load_input_vertex with it): addr 64..72
+        // in words; with 72 clear (.AB) Rd gets vertex 0's word and Rd + 1 vertex 1's, with it set (.C) Rd gets vertex 2's. The vertices are those the barycentric coordinates
+        // (a[0x3a8] / a[0x3b4], x y z) weigh. Resident Evil 4 (v131072) reads generic attribute 1, 2 or 3 this way in 7,225 of its 18,248 pixel shaders, never one it also interpolates.
+        // Each read is an input of its own (UserDefinedPerVertex, a flat vec4 named dm_pv<location>_<vertex>), which dmsh_rewrite.per_vertex turns into MSL's vertex_value<float4>
+        public static void ALdTram(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+            int addr = x.Bits(64, 72) << 2;
+            bool vertexC = x.Bits(72, 73) != 0;
+
+            if (addr is < AttributeConsts.UserAttributeBase or >= AttributeConsts.UserAttributeEnd)
+            {
+                throw new NotSupportedException($"LDTRAM of a[0x{addr:x}], not a user attribute");
+            }
+
+            int location = (addr - AttributeConsts.UserAttributeBase) >> 4;
+            int component = (addr >> 2) & 3;
+
+            for (int i = 0; i < (vertexC ? 1 : 2); i++)
+            {
+                if (x.Rd + i >= RegisterConsts.RegisterZeroIndex)
+                {
+                    break;
+                }
+
+                Operand value = context.Load(StorageKind.Input, IoVariable.UserDefinedPerVertex, null, Const(location * 3 + (vertexC ? 2 : i)), Const(component));
+
+                context.Copy(Register(x.Rd + i, RegisterType.Gpr), value);
+            }
         }
 
         // Geometry and tessellation stages. OUT (opcode 0x124 in the ALU forms): Rd = the new output handle, Ra the old, the stream in the second source; 78..80 emit (1),
@@ -133,17 +181,37 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (stage != null)
             {
-                // A task or mesh shader's stage input (QueryAmpereStageMemory). Mode 0x78: its workgroup's number; 0x38: a word of the payload its task wrote, [Ra + offset];
-                // 0xb8: a word it wrote itself with 0x927's mode 0xb8 (Ocarina of Time's task shader 5d3a096025e375a1 reads its payload back in a later thread)
+                // A task or mesh shader's stage input (QueryAmpereStageMemory). Mode 0x78: its workgroup's number; 0x38: a word of the payload its task wrote, [Ra + offset].
+                // The mode's bits as nvdisasm names them: 0x80 .O (the output area), 0x40 .SKEW, 0x30 .ATTR, 0x08 .32. So 0xf8 (ISBERD.O.ATTR.SKEW.32) and 0xb8 (.O.ATTR.32)
+                // read back a word the shader's own ISBEWR of the same mode wrote: 0xf8 reads the SoA attribute blocks, 0xb8 reads the mesh shader's non-skew ISBE shared area
+                // (control +0x5c bytes immediately after the SoA blocks: Kunitsu-Gami 53c9b74aa94e1ca8 / 278567d9138f02e8) or a task's payload (Ocarina of Time 5d3a096025e375a1).
+                // PRAGMATA's mesh shaders 5aab38bb5ba67ef7 and 28ef097c07ceb429 (the title's lunar terrain) read the x, y and w of each triangle's three positions back via 0xf8
+                // and swap two of its indices by the sign of their determinant (a mirrored instance's winding). From uncraftablexd's PRAGMATA bring-up (PR #1407)
                 int mode = x.Bits(72, 80);
+                int area = mode & ~0x0c;
+                int width = mode & 0x0c;
 
-                if (mode != 0x78 && mode != 0x38 && mode != 0xb8)
+                if (mode != 0x78 && (width == 0x0c || (area != 0x30 && area != 0xb0 && area != 0xf0)))
                 {
                     throw AFail(context, $"ISBERD mode {mode:x2} in a task or mesh shader");
                 }
 
-                Operand addr = mode == 0x78 ? Const(stage[0]) : context.IAdd(AGpr(x.Ra), Const(stage[mode == 0xb8 ? 2 : 1] + (int)x.SignedField(40, 64)));
-                EmitLoad(context, StorageKind.SharedMemory, LsSize2.B32, addr, x.Rd, 0);
+                // Bits 74..75 select U8/U16/B32 (Mesa NAK sm70_encode.rs OpIsberd/OpIsbewr). Fast Fusion's task/mesh pair reads U16 payload entries (mode 0x34).
+                LsSize2 size = width switch { 0 => LsSize2.U8, 4 => LsSize2.U16, _ => LsSize2.B32 };
+                int inputWords = area == 0x30 ? context.TranslatorContext.GpuAccessor.QueryAmpereStageInputWords() : 0;
+                if (inputWords > 0)
+                {
+                    // Stage input kept apart (ResourceManager.GetStageInputMemoryId): dmsh_meshstage.py backs dm_stage_in with the task's device-buffer payload slice.
+                    int id = context.ResourceManager.GetStageInputMemoryId(inputWords);
+                    Operand inAddr = context.IAdd(AGpr(x.Ra), Const((int)x.SignedField(40, 64)));
+                    EmitLoad(context, StorageKind.SharedMemory, size, inAddr, x.Rd, 0, id);
+                    return;
+                }
+
+                int baseOffset = area == 0x30 ? stage[1] : stage[2];
+                Operand addr = mode == 0x78 ? Const(stage[0])
+                    : context.IAdd(AGpr(x.Ra), Const(baseOffset + (int)x.SignedField(40, 64)));
+                EmitLoad(context, StorageKind.SharedMemory, size, addr, x.Rd, 0);
                 return;
             }
 
@@ -153,30 +221,52 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
         }
 
-        // Task and mesh shaders' stage output (0x927), [Ra + offset], Rb, mode 72..79: 0xb8 a word of the task's payload; 0xf8 a word of a mesh shader's attributes (each component
-        // 0x80 bytes for 32 vertices or primitives); 0x88 the primitive count byte, 0x80 a primitive index byte. Bytes go through the shared memory's byte store, a compare-and-swap
+        // Task and mesh shaders' stage output (0x927), [Ra + offset], Rb, mode 72..79: 0xb8 a word of the task's payload or a mesh shader's non-skew ISBE shared area
+        // (control +0x5c bytes following the SoA blocks, dmsh_meshstage.memory()); 0xf8 a word of a mesh shader's SoA attributes (each component 0x80 bytes for 32 vertices or
+        // primitives); 0x88 a big-endian 32-bit word of the primitive area at (addr & ~3) (the primitive count at [RZ + 3] in byte 3, or four packed index bytes at
+        // [lane * 12 + {7, 11, 15}] in Kunitsu-Gami 53c9b74aa94e1ca8); 0x80 a single primitive index byte. Bytes go through the shared memory's byte store, a compare-and-swap
         // on the word (SharedStoreSmallIntCas), since neighbouring threads write neighbouring bytes. A mesh workgroup of 32 threads is one warp on the console, all at the same
-        // instruction, so the zero count each thread writes first (Mario Kart World: at its start) cannot pass the count one thread writes later; Metal's threads run in no such step,
-        // and the stage memory starts at zero (dmsh_meshstage.py), so that store is left out
+        // instruction, so the zero count each thread writes first at [RZ + 3] (Mario Kart World: at its start) cannot pass the count one thread writes later; Metal's threads run
+        // in no such step, and the stage memory starts at zero (dmsh_meshstage.py), so that startup store is left out
         public static void AStageOut(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
             int[] stage = context.TranslatorContext.GpuAccessor.QueryAmpereStageMemory();
             int mode = x.Bits(72, 80);
+            int area = mode & ~0x0c;
+            int width = mode & 0x0c;
 
-            if (stage == null || (mode != 0xb8 && mode != 0xf8 && mode != 0x88 && mode != 0x80))
+            if (stage == null || (mode != 0x88 && mode != 0x80 && (width == 0x0c || (area != 0xb0 && area != 0xf0))))
             {
                 throw AFail(context, $"stage output store mode {mode:x2} outside a task or mesh shader");
             }
 
-            if (mode == 0x88 && x.Rb == RegisterConsts.RegisterZeroIndex)
+            if (mode == 0x88)
             {
+                int imm = (int)x.SignedField(40, 64);
+
+                if (x.Rb == RegisterConsts.RegisterZeroIndex && x.Ra == RegisterConsts.RegisterZeroIndex && imm == 3)
+                {
+                    return;
+                }
+
+                // ISBEWR.O.PRIM.32 writes a 32-bit big-endian word at (addr & ~3): byte 0 of Rb lands at (addr & ~3) + 3, byte 3 at (addr & ~3).
+                Operand raw = context.IAdd(AGpr(x.Ra), Const(stage[3] + imm));
+                Operand wordOffset = context.ShiftRightU32(raw, Const(2));
+                Operand v = AGpr(x.Rb);
+                Operand b0 = context.BitwiseAnd(context.ShiftRightU32(v, Const(24)), Const(0xff));
+                Operand b1 = context.BitwiseAnd(context.ShiftRightU32(v, Const(8)), Const(0xff00));
+                Operand b2 = context.BitwiseAnd(context.ShiftLeft(v, Const(8)), Const(0xff0000));
+                Operand b3 = context.ShiftLeft(v, Const(24));
+                Operand swapped = context.BitwiseOr(context.BitwiseOr(b0, b1), context.BitwiseOr(b2, b3));
+                context.Store(StorageKind.SharedMemory, context.ResourceManager.SharedMemoryId, wordOffset, swapped);
                 return;
             }
 
-            bool word = mode == 0xb8 || mode == 0xf8;
-            Operand addr = context.IAdd(AGpr(x.Ra), Const((word ? stage[2] : stage[3]) + (int)x.SignedField(40, 64)));
-            EmitStore(context, StorageKind.SharedMemory, word ? LsSize2.B32 : LsSize2.U8, addr, x.Rb, 0);
+            bool attr = area == 0xb0 || area == 0xf0;
+            LsSize2 size = attr ? width switch { 0 => LsSize2.U8, 4 => LsSize2.U16, _ => LsSize2.B32 } : LsSize2.U8;
+            Operand addr = context.IAdd(AGpr(x.Ra), Const((attr ? stage[2] : stage[3]) + (int)x.SignedField(40, 64)));
+            EmitStore(context, StorageKind.SharedMemory, size, addr, x.Rb, 0);
         }
 
         public static void ALepc(EmitterContext context)
@@ -191,6 +281,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
             if (x.Rd + 1 < RegisterConsts.RegisterZeroIndex)
             {
                 context.Copy(Register(x.Rd + 1, RegisterType.Gpr), Const(0));
+            }
+        }
+
+        // AL2P Rd, Ra, addr (40..50): the physical address of attribute addr indexed by Ra, which ALD / AST with bit 77 then read and write, Ra + addr as on Maxwell
+        // (InstEmitAttribute Al2p). Metroid Prime 4: Beyond – Nintendo Switch 2 Edition's vertex shaders index their attributes this way (44,958 of its shaders)
+        public static void AAl2p(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+
+            if (x.Rd < RegisterConsts.RegisterZeroIndex)
+            {
+                context.Copy(Register(x.Rd, RegisterType.Gpr), context.IAdd(AGpr(x.Ra), Const(x.Bits(40, 50))));
             }
         }
 
@@ -214,10 +316,60 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (!x.Bit(77) && x.Ra != RegisterConsts.RegisterZeroIndex)
             {
+                if (x.Bit(76))
+                {
+                    // AST.P addresses the patch map, including the six tessellation factors at 0..0x17. Welcome Tour's Bezel hull shader writes
+                    // its outer factor at InvocationId * 4 (Ra), then its inner factor at 0x10. The ordinary attribute path only takes a fixed offset.
+                    Operand address = GetSrcReg(context, x.Ra);
+
+                    for (int i = 0; i <= x.Bits(74, 76) && x.Rb + i <= RegisterConsts.RegisterZeroIndex; i++)
+                    {
+                        AStorePatchIndexed(context, context.IAdd(address, Const(x.Bits(40, 50) + i * 4)), GetSrcReg(context, x.Rb + i));
+                    }
+
+                    return;
+                }
+
                 throw AFail(context, "AST with an offset register and an address");
             }
 
             EmitAst(context, x.Ra, x.Rb, x.Bits(40, 50), x.Bits(74, 76), x.Bit(76), x.Bit(77));
+        }
+
+        private static void AStorePatchIndexed(EmitterContext context, Operand address, Operand value)
+        {
+            Operand end = Label();
+            Operand inner = Label();
+            Operand user = Label();
+            Operand word = context.ShiftRightU32(address, Const(2));
+
+            context.BranchIfFalse(inner, context.ICompareLessUnsigned(word, Const(4)));
+            context.Store(StorageKind.OutputPerPatch, IoVariable.TessellationLevelOuter, null, word, value);
+            context.Branch(end);
+            context.MarkLabel(inner);
+
+            context.BranchIfFalse(user, context.ICompareLessUnsigned(word, Const(6)));
+            context.Store(StorageKind.OutputPerPatch, IoVariable.TessellationLevelInner, null, context.ISubtract(word, Const(4)), value);
+            context.Branch(end);
+            context.MarkLabel(user);
+
+            // A location must be constant in the SPIR-V interface, while its vector component may be indexed. Dispatch by location, with the
+            // final half-vector bounded by the patch map's end (0x200). Addresses outside the map have no output, as for an invalid fixed offset.
+            context.BranchIfTrue(end, context.ICompareGreaterOrEqualUnsigned(address, Const(AttributeConsts.UserAttributePerPatchEnd)));
+            Operand relative = context.ISubtract(address, Const(AttributeConsts.UserAttributePerPatchBase));
+            Operand location = context.ShiftRightU32(relative, Const(4));
+            Operand component = context.BitwiseAnd(context.ShiftRightU32(relative, Const(2)), Const(3));
+
+            for (int i = 0; i < (AttributeConsts.UserAttributePerPatchEnd - AttributeConsts.UserAttributePerPatchBase + 15) / 16; i++)
+            {
+                Operand next = Label();
+                context.BranchIfFalse(next, context.ICompareEqual(location, Const(i)));
+                context.Store(StorageKind.OutputPerPatch, IoVariable.UserDefined, null, Const(i), component, value);
+                context.Branch(end);
+                context.MarkLabel(next);
+            }
+
+            context.MarkLabel(end);
         }
 
         // ---- global memory ----
@@ -333,6 +485,102 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 }
 
                 context.Copy(Register(x.Rd + index, RegisterType.Gpr), value);
+            }
+
+            if (lblSkip != null)
+            {
+                context.MarkLabel(lblSkip);
+            }
+        }
+
+        // ULDG URd, [URa + imm32], !UPs (0x8b8): uniform global load through a 64-bit uniform address pair {URa + 1:URa} + signed 32-bit offset,
+        // size 73..76 (LsSize), zero-out uniform predicate at 87..90 when bit 91 is set (true = zero URd and skip load; false = load into URd).
+        // Assassin's Creed Shadows compute shaders (122 shaders, 496 sites) emit this for bounds-checked uniform buffer/SSBO loads where UPs holds
+        // the out-of-bounds test (size < offset + 4, or offset < 0 || ANY(offset + 4 > size)) and URd == URa.
+        public static void AUldg(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+
+            if (!x.Bit(91) || x.Bits(64, 73) != 0 || x.Bits(76, 87) != 0 || x.Bits(92, 96) != 0)
+            {
+                throw AFail(context, $"ULDG form {x.Bits(64, 96):x8}");
+            }
+
+            LsSize size = (LsSize)x.Bits(73, 76);
+            int count = GetVectorCount(size);
+            StorageKind storageKind = GetStorageKind(size);
+
+            int urd = ARd(x, uniform: true);
+            int ura = x.Bits(24, 30);
+            int baseOffset = (int)x.Imm32;
+
+            // Read the 64-bit address before zeroing or writing URd: in all observed sites URd == URa.
+            Operand addrLo = ura == RegisterConsts.UniformZeroIndex ? Const(0) : Register(ura, RegisterType.Uniform);
+            Operand addrHi = ura + 1 >= RegisterConsts.UniformZeroIndex ? Const(0) : Register(ura + 1, RegisterType.Uniform);
+            (Operand[] los, Operand[] his) = (new Operand[count], new Operand[count]);
+
+            for (int index = 0; index < count; index++)
+            {
+                int offset = baseOffset + index * 4;
+                Operand lo = addrLo;
+                Operand hi = addrHi;
+
+                if (offset != 0)
+                {
+                    Operand sum = context.IAdd(lo, Const(offset));
+                    Operand carry = offset > 0
+                        ? context.ConditionalSelect(context.ICompareLessUnsigned(sum, lo), Const(1), Const(0))
+                        : context.ConditionalSelect(context.ICompareGreaterUnsigned(sum, lo), Const(-1), Const(0));
+
+                    hi = context.IAdd(hi, carry);
+                    lo = sum;
+                }
+
+                (los[index], his[index]) = (context.Copy(lo), context.Copy(hi));
+            }
+
+            Operand zeroPred = null;
+            int up = x.Bits(87, 90);
+            bool upInv = x.Bit(90);
+
+            if (up != RegisterConsts.PredicateTrueIndex || !upInv)
+            {
+                zeroPred = APred(context, x, 87, 90, uniform: true);
+            }
+
+            Operand lblSkip = null;
+
+            if (zeroPred != null)
+            {
+                for (int index = 0; index < count && urd + index < RegisterConsts.UniformZeroIndex; index++)
+                {
+                    context.Copy(ADestReg(urd + index, uniform: true), Const(0));
+                }
+
+                lblSkip = Label();
+                context.BranchIfTrue(lblSkip, zeroPred);
+            }
+
+            bool vector = count > 1 && storageKind == StorageKind.GlobalMemory && urd + count <= RegisterConsts.UniformZeroIndex;
+            int group = vector ? ++context.GlobalVectorGroups : 0;
+
+            for (int index = 0; index < count; index++)
+            {
+                if (urd + index >= RegisterConsts.UniformZeroIndex)
+                {
+                    break;
+                }
+
+                Operand value = context.Load(storageKind, los[index], his[index]);
+
+                if (vector && value.AsgOp is Operation load)
+                {
+                    load.GlobalVectorCount = count;
+                    load.GlobalVectorWord = index;
+                    load.GlobalVectorGroup = group;
+                }
+
+                context.Copy(ADestReg(urd + index, uniform: true), value);
             }
 
             if (lblSkip != null)
@@ -549,59 +797,93 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         // ---- surfaces ----
 
+        // A surface instruction's handle. The bound forms (0xb97..0xb9d, 0x593, 0x595, 0x59f) name its constant buffer word as a texture's (40..59). The register
+        // forms, 0x1ff below them, hold it in the register at 64..72 (Rc), and bindless elimination finds the word the register was loaded from, as for TEX through
+        // a register. Orbitals' (Unreal Engine 5.6) global compute shaders take an Unreal ShaderPrint counter with SUATOM.ADD.U32 on a 1D buffer image whose handle a MOV
+        // read from c[3][0] (45389d82b79dbf0c +0x1850: MOV R12, c[3][0]; MOV R20, R12; SUATOM R12, [R12], R24, R20); 5 shaders stopped at the opcode.
+        private static (int Handle, int CbufSlot, bool Bindless) ASurfaceHandle(EmitterContext context, AmpereOp x)
+        {
+            if (x.Opcode is 0x394 or 0x396 or 0x3a0 or 0x998 or 0x99a or 0x99c or 0x99e)
+            {
+                return (0, TextureOperation.DefaultCbufSlot, true);
+            }
+
+            (int handle, int cbufSlot) = ATexHandle(context, x);
+
+            return (handle, cbufSlot, false);
+        }
+
         // SULD Rd, [Ra] (0xb97 formatted with a channel mask at 72..76, 0xb99 binary with a size at 73..76) and SUST [Ra], Rb (0xb9b, 0xb9d): the handle as
-        // a texture's (40..59), the dimension at 61..64 (1D, 1D buffer, 1D array, 2D, 2D array, 3D: Maxwell's SuDim)
+        // a texture's (40..59), the dimension at 61..64 (1D, 1D buffer, 1D array, 2D, 2D array, 3D: Maxwell's SuDim). 0x998..0x99e use Rc.
+        // 0xf97 / 0xf9b are the formatted load / store with a uniform handle at 40..46,
+        // as in The Witcher 3's SULD.P.2D.IGN R4, [R2], UR4 and SUST.P.2D.IGN [R2], R4, UR4.
         public static void ASurface(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
-            (int handle, int cbufSlot) = ATexHandle(context, x);
-            bool formatted = x.Opcode is 0xb97 or 0xb9b;
             SuDim dim = (SuDim)x.Bits(61, 64);
+            bool uniformHandle = x.Opcode is 0xf97 or 0xf9b;
+            (int handle, int cbufSlot, bool bindless) = uniformHandle ? (0, TextureOperation.DefaultCbufSlot, true) : ASurfaceHandle(context, x);
+            int handleRegister = uniformHandle ? x.Bits(40, 46) : x.Rc;
+            RegisterType handleType = uniformHandle ? RegisterType.Uniform : RegisterType.Gpr;
+            bool formatted = uniformHandle || x.Opcode is 0xb97 or 0xb9b or 0x998 or 0x99c;
             SuSize size = formatted ? 0 : (SuSize)x.Bits(73, 76);
             SuRgba mask = formatted ? (SuRgba)x.Bits(72, 76) : 0;
 
-            if (x.Opcode is 0xb97 or 0xb99)
+            if (x.Opcode is 0xb97 or 0xb99 or 0x998 or 0x99a or 0xf97)
             {
-                EmitSuld(context, CacheOpLd.Ca, dim, size, handle, mask, x.Ra, x.Rd, 0, formatted, false, false, cbufSlot);
+                EmitSuld(context, CacheOpLd.Ca, dim, size, handle, mask, x.Ra, x.Rd, handleRegister, formatted, false, bindless, cbufSlot, handleType);
             }
             else
             {
-                EmitSust(context, CacheOpSt.Wb, dim, size, handle, mask, x.Ra, x.Rb, 0, formatted, false, false, cbufSlot);
+                EmitSust(context, CacheOpSt.Wb, dim, size, handle, mask, x.Ra, x.Rb, handleRegister, formatted, false, bindless, cbufSlot, handleType: handleType);
             }
         }
 
-        // SURED [Ra], Rb (0x59f): an image reduction through a handle, laid out as SUATOM with no result: the coordinates from Ra, the value in Rb, the handle at 40..59, the dimension
-        // at 61..64, the size at 73..76 and the operation at 87..91 (Eglantine's lowering to Maxwell names the fields). Mario Kart World's compute shader adds 1 at (R4, R5) of a 2D
-        // image; its word 2 is SUATOM's in Donkey Kong Bananza's encoding less the predicate result. Yoshi and the Mysterious Book's compute shaders take other operations in SUATOM's field (MAX, OR, MIN on
-        // 32 bits); a size other than 32 bits (its Nanite shaders' MAX.U64) or another form is refused
+        // SURED [Ra], Rb (0x59f, register handle 0x3a0): an image reduction through a handle, laid out as SUATOM with no result (Mesa NAK sm70_encode.rs OpSuAtom):
+        // coordinates in Ra, value in Rb, handle at 40..59 (or Rc at 64..72 for 0x3a0), dimension 61..64, .BA bit 72, size 73..76, SM80+ memory scope/order 77..81,
+        // eviction priority 84..87 and operation 87..90. Memory scope/order (e.g. 0x7 .STRONG.GPU, 0xa .STRONG.SYS in Pokemon Scarlet's Switch 2 program) and eviction
+        // priority are ignored on Metal's unified-memory atomics, matching SUATOM/SULD/SUST/ATOMG/RED. Signed and unsigned 32-bit reductions go through EmitSured;
+        // only the supported U64 min/max forms take the wide path.
         public static void ASured(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+            SuatomSize size = (SuatomSize)x.Bits(73, 76);
 
-            if ((x.Bits(64, 96) & ~(0xf << 23)) != 0x0010e000 || x.Bits(59, 61) != 0)
+            if (x.Bits(59, 61) != 0 || (x.Opcode != 0x3a0 && x.Bits(64, 72) != 0) || x.Bit(72) || x.Bit(76) ||
+                x.Bits(81, 84) != 0 || x.Bits(90, 96) != 0 ||
+                size is not (SuatomSize.U32 or SuatomSize.S32 or SuatomSize.U64))
             {
                 throw AFail(context, $"SURED form {x.Bits(64, 96):x8}");
             }
 
-            (int handle, int cbufSlot) = ATexHandle(context, x);
+            (int handle, int cbufSlot, bool bindless) = ASurfaceHandle(context, x);
 
-            EmitSured(context, (SuDim)x.Bits(61, 64), 0, (RedOp)x.Bits(87, 91), SuatomSize.U32, handle, x.Ra, x.Rb, 0, false, isBindless: false, cbufSlot: cbufSlot);
+            // U64 (PRAGMATA's visibility buffer, SURED.D.2D.MAX.U64: depth << 32 | primitive id, 336 compute shaders): a 64-bit max / min with no result, which EmitSuatom writes as Metal's
+            // 64-bit texture atomics (it refuses every other 64-bit form). The value is the pair Rb (low word), Rb + 1. After uncraftablexd's PRAGMATA bring-up (PR #1801)
+            if (size == SuatomSize.U64)
+            {
+                EmitSuatom(context, (SuDim)x.Bits(61, 64), 0, (SuatomOp)x.Bits(87, 90), SuatomSize.U64, handle, x.Ra, x.Rb, x.Rc, RegisterConsts.RegisterZeroIndex, false, isBindless: bindless, compareAndSwap: false, cbufSlot: cbufSlot);
+                return;
+            }
+
+            EmitSured(context, (SuDim)x.Bits(61, 64), 0, (RedOp)x.Bits(87, 90), size, handle, x.Ra, x.Rb, x.Rc, false, isBindless: bindless, cbufSlot: cbufSlot);
         }
 
         // SUATOM Rd, [Ra], Rb (0x593): an atomic on an image through a handle, laid out as SUST's (handle 40..59, dimension 61..64) and as ATOMG's (operation
         // 87..91, size 73..76, Pu 81..83). Donkey Kong Bananza's append compute shaders take a counter with it (SUATOM.ADD.U32 on a 1D image, the old value
         // shuffled to the warp) before their SUST. The handle may be in the game's own uniform buffer, as a texture's. A predicate result is not met in a game: refused.
+        // 0x394: the handle in Rc (ASurfaceHandle)
         public static void ASuatom(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
-            (int handle, int cbufSlot) = ATexHandle(context, x);
+            (int handle, int cbufSlot, bool bindless) = ASurfaceHandle(context, x);
 
             if (x.Bits(81, 84) != 7)
             {
                 throw AFail(context, "SUATOM with a predicate result");
             }
 
-            EmitSuatom(context, (SuDim)x.Bits(61, 64), 0, (SuatomOp)x.Bits(87, 91), (SuatomSize)x.Bits(73, 76), handle, x.Ra, x.Rb, 0, x.Rd, false, isBindless: false, compareAndSwap: false, cbufSlot: cbufSlot);
+            EmitSuatom(context, (SuDim)x.Bits(61, 64), 0, (SuatomOp)x.Bits(87, 91), (SuatomSize)x.Bits(73, 76), handle, x.Ra, x.Rb, x.Rc, x.Rd, false, isBindless: bindless, compareAndSwap: false, cbufSlot: cbufSlot);
         }
 
         // BAR.SYNC: the workgroup barrier
@@ -618,6 +900,22 @@ namespace Ryujinx.Graphics.Shader.Instructions
         }
 
         // ---- textures ----
+
+        // SUATOM.CAS Rd, [Ra], Rb (0x595): the compare-and-swap of an image through a handle, 0x593's layout with no operation field. Rb is the value compared with and
+        // Rb + 1 the new value (Mesa NAK: opcode 0x396 for AtomOp::CmpExch beside 0x394, as 0x593 is beside 0x394 with the handle bound; its data source is the pair
+        // {compare, new value}), which is the order EmitSuatom reads them in. Rd is the old value (PRAGMATA: compute shader 50fece0d891feba4, Rd = RZ). 0x396: the handle in Rc
+        public static void ASuatomCas(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+            (int handle, int cbufSlot, bool bindless) = ASurfaceHandle(context, x);
+
+            if (x.Bits(81, 84) != 7)
+            {
+                throw AFail(context, "SUATOM.CAS with a predicate result");
+            }
+
+            EmitSuatom(context, (SuDim)x.Bits(61, 64), 0, 0, (SuatomSize)x.Bits(73, 76), handle, x.Ra, x.Rb, x.Rc, x.Rd, false, isBindless: bindless, compareAndSwap: true, cbufSlot: cbufSlot);
+        }
 
         // Texture dimension (61..64) → Maxwell's TexDim
         private static TexDim ATexDim(EmitterContext context, int dim)
@@ -737,9 +1035,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand boundHandle = null;
             // 0xf69 and 0x36a are TMML the same way (0xb69's other fields; Kirby Air Riders: 4,776 pixel shaders).
             bool handleInB = opcode is 0x361 or 0x364 or 0x367 or 0x36a;
-            bool bindless = handleInB || opcode is 0xf60 or 0xf63 or 0xf6c or 0xf69;
+            // 0x36d is TXD the same way (0xb6c's other fields), but its handle leads the first block, the coordinates after it: the second holds only the derivatives
+            // (PRAGMATA's pixel shader b8246ccc36f8d648: Ra = R0, the texture word ORed with c[2] + 0x568, a separate sampler; R1, R2 the coordinates; Rb = R20..R23, four
+            // products of the screen-space gradients; 84 of 164 shaders of a sample of its shaders stopped here)
+            bool handleInA = opcode == 0x36d;
+            // 0xf66 is TLD the same way (0xb66's other fields), by the family's pattern: uniform-register forms at 0xf60 + 3n beside 0xb60 + 3n (PRAGMATA: 17 shaders)
+            bool bindless = handleInB || handleInA || opcode is 0xf60 or 0xf63 or 0xf66 or 0xf6c or 0xf69;
 
-            if (opcode is 0xf60 or 0xf63 or 0xf6c or 0xf69)
+            if (opcode is 0xf60 or 0xf63 or 0xf66 or 0xf6c or 0xf69)
             {
                 int ur = x.Bits(40, 46);
 
@@ -748,7 +1051,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (bindless)
             {
-                opcode = opcode is 0xf63 or 0xf6c or 0xf69 ? opcode - 0x400 : opcode is 0x364 or 0x367 or 0x36a ? opcode + 0x7ff : 0xb60;
+                opcode = opcode is 0xf63 or 0xf66 or 0xf6c or 0xf69 ? opcode - 0x400 : opcode is 0x364 or 0x367 or 0x36a or 0x36d ? opcode + 0x7ff : 0xb60;
             }
 
             TexDim dim = ATexDim(context, x.Bits(61, 64));
@@ -825,7 +1128,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
             if (opcode == 0xb6c)
             {
                 int n0 = coords + (isArray || offset ? 1 : 0);
-                (List<Operand> a, List<Operand> b) = ATexBlocks(context, x, n0, 2 * coords);
+                (List<Operand> a, List<Operand> b) = ATexBlocks(context, x, n0 + (handleInA ? 1 : 0), 2 * coords);
+
+                if (handleInA)
+                {
+                    boundHandle = a[0];
+                    a = a.GetRange(1, a.Count - 1);
+                }
 
                 if (bindless)
                 {
@@ -911,9 +1220,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     {
                         if (plainFetch)
                         {
-                            Operand fetchX = sources[^1];
-                            sources[^1] = context.BitwiseAnd(fetchX, Const(0x3FFF));
-                            sources.Add(context.ShiftRightU32(fetchX, Const(14)));
+                            sources.Add(Const(0));
+                            flags |= TextureFlags.RowWrap;
                             context.TranslatorContext.GpuAccessor.RecordTexelFetch1D(handle);
                         }
                         else
@@ -1071,9 +1379,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
             int mask = x.Bits(72, 76);
             // 0x370 is to 0xb6f as 0x361 to 0xb60: the handle in a register, Ra, with the LOD after it (Fire Emblem Fortune's Weave's lighting: MOV R1c, R64; MOV R1d, RZ; TXQ R1d, R1c). The shape
             // has no field here and the size query does not depend on it, so 2D, as Maxwell's bindless TXQ
-            bool bindless = x.Opcode == 0x370;
+            // 0xf6f is to 0xb6f as 0xf60 to 0xb60: the handle in a uniform register at 40..46, Ra the LOD (PRAGMATA: 12 shaders, the size of a texture whose handle a ULDC read)
+            bool inUniform = x.Opcode == 0xf6f;
+            bool bindless = x.Opcode == 0x370 || inUniform;
             (int handle, int cbufSlot) = bindless ? (0, TextureOperation.DefaultCbufSlot) : ATexHandle(context, x);
-            SamplerType type = bindless ? SamplerType.Texture2D : context.TranslatorContext.GpuAccessor.QuerySamplerType(handle);
+            int metaSlot = bindless ? -1 : context.TranslatorContext.GpuAccessor.QueryTextureMetadataSlot(handle, cbufSlot);
+            SamplerType type = bindless || metaSlot >= 0 ? SamplerType.Texture2D : context.TranslatorContext.GpuAccessor.QuerySamplerType(handle, cbufSlot);
             TextureFlags flags = bindless ? TextureFlags.Bindless : TextureFlags.None;
 
             int count = BitOperations.PopCount((uint)mask);
@@ -1086,11 +1397,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             Operand Src(int reg) => reg >= RegisterConsts.RegisterZeroIndex ? Const(0) : context.Copy(Register(reg, RegisterType.Gpr));
 
-            Operand[] sources = bindless ? [Src(x.Ra), Src(x.Ra + 1)] : [Src(x.Ra)];
+            Operand Ur(int ur) => ur == RegisterConsts.UniformZeroIndex ? Const(0) : context.Copy(Register(ur, RegisterType.Uniform));
+
+            Operand[] sources = inUniform ? [Ur(x.Bits(40, 46)), Src(x.Ra)] : bindless ? [Src(x.Ra), Src(x.Ra + 1)] : [Src(x.Ra)];
 
             if (query == 0)
             {
-                SetBindingPair setAndBinding = bindless ? default : context.ResourceManager.GetTextureOrImageBinding(
+                SetBindingPair setAndBinding = bindless ? default : metaSlot >= 0 ? new SetBindingPair(TextureOperation.SlotQuerySet, metaSlot) : context.ResourceManager.GetTextureOrImageBinding(
                     Instruction.TextureQuerySize, type, TextureFormat.Unknown, TextureFlags.None, cbufSlot, handle);
                 int r = 0;
 
@@ -1104,7 +1417,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             else if (query == 1)
             {
-                SetBindingPair setAndBinding = bindless ? default : context.ResourceManager.GetTextureOrImageBinding(
+                SetBindingPair setAndBinding = bindless ? default : metaSlot >= 0 ? new SetBindingPair(TextureOperation.SlotQuerySet, metaSlot) : context.ResourceManager.GetTextureOrImageBinding(
                     Instruction.TextureQuerySamples, type, TextureFormat.Unknown, TextureFlags.None, cbufSlot, handle);
                 int r = 0;
 

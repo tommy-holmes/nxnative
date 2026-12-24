@@ -49,11 +49,11 @@ def reader(src):
     viewports is not implemented.
     Unknown expressions are rejected rather than losing their culling effect.
     """
-    builtin = 'gl_BuiltIn_5253'
+    builtin = 'gl_ViewportMask'
     if builtin not in src:
         return src
     store = re.compile(r'\bspvArrayCopyFromStackToStack\(\s*' + builtin
-                       + r'\s*,\s*as_type<int>\((\w+)\)\.elements\s*\);')
+                       + r'\s*,\s*as_type<int>\((\w+)\)(?:\.elements)?\s*\);')
     lowered, n = store.subn(r'dm_gs_viewport_mask = as_type<uint>(\1);', src)
     if not n or builtin in lowered or 'dm_gs_viewport_mask' in src:
         raise ValueError('geometry reader: unsupported viewport-mask expression')
@@ -90,7 +90,8 @@ def capture(src):
     for semantic, name in [('vertex_id', 'dm_vid'), ('instance_id', 'dm_iid')]:
         found = re.search(r'uint (\w+) \[\[' + semantic + r'\]\]', params)
         if found:
-            pro += f'    uint {name} = {found.group(1)};\n'
+            if found.group(1) != name:   # a domain shader rewritten as a vertex function (dmsh_tess.py) already names its vertex ID dm_vid
+                pro += f'    uint {name} = {found.group(1)};\n'
         else:
             params += (', ' if params else '') + f'uint {name} [[{semantic}]]'
     stores = [(k, f'as_type<uint>({e})') for k, e in output_words(src).items()]

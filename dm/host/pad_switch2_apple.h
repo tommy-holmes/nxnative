@@ -18,17 +18,21 @@
 // DM_SW2_GYRO_DPS=<degrees per second per count> adjust the motion axes and scale (switch2_proto.h s2_motion). On a Pro Controller 2, pairing, buttons, sticks and Home are checked on hardware; its motion map and scale are not measured.
 #pragma once
 #include "switch2_proto.h"
+#include "input_map.h"
 #include "hle_haptics.h"
 
-typedef struct s2_pad { s2_pad_state st; char name[48]; struct s2_pad *next; } s2_pad;
+typedef struct s2_pad { s2_pad_state st; int alone; char name[48];   // alone: split off by the player (SL + SR held), not a pair that lost a half
+    struct s2_pad *next; } s2_pad;
 
 // The front end's side. All calls come on the main queue.
 typedef struct {
-    void (*attach)(s2_pad *p);   // a new pad: take it a player slot (player() then names it, -1 for none)
+    int (*attach)(s2_pad *p);    // a new pad: take it a player slot (player() then names it). 1: kept, with a player or waiting for its first button press (DM_PAD_PRESS_TO_JOIN:
+                                 // player() is -1 until read() gives it one); 0: no free player, and the controller is let go
     void (*detach)(s2_pad *p);   // the pad's last controller went: it is already off the list and is freed after the call
     void (*read)(s2_pad *p);     // the pad's state changed
     int (*player)(s2_pad *p);    // 0-based player, -1 without one
     int (*blocked)(void);        // the game takes no controller input now (focus lost, the Home quit prompt open); NULL: never
+    const pad_map *padmap;       // optional DM_PAD_MAP (input_map.h): resolves GL / GR on separate Joy-Con device states (dm_joy_set); NULL leaves them unassigned
 } dm_switch2_front;
 
 int dm_switch2_start(const dm_switch2_front *front);   // 1: started; 0: off (DM_SW2 is not 1, or the Info.plist has no Bluetooth usage description)

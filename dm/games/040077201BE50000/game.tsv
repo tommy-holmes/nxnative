@@ -33,10 +33,10 @@ sys_resource	0x2000000
 
 # ---- Shader split ----
 # every shader is in /Asset/assets_a000.dat or /Bin/Nvn2-upper_left.ndsr
+# The game sets near-zero NVN depth (nvnDeviceSetDepthMode): pipeline bases made before it runs (the Mac app's archive, the Mac prebuild) use main0_z.
+depth_mode	zero
 shader_groups	/Asset/=shader /Bin/=shader
 shader_note	Kirby Air Riders shaders
 
 # ---- Textures ----
-# The game fills textures from the CPU in place while it plays, with no NVN call over the texels: without both keys some props and panels stay all-zero ASTC, which Metal decodes as magenta
-tex_flush_upload	on
-tex_dirty_upload	on
+# The game fills textures from the CPU in place while it plays, with no NVN call over the texels: without tex_dirty_upload some props and panels stay all-zero ASTC, which Metal decodes as magenta

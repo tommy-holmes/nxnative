@@ -5,6 +5,7 @@ import json, os, re, struct, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parents[1] / 'tools'
+sys.path.insert(0, str(TOOLS)); import dmsh_chain   # noqa: E402  (the chain's MSL version)
 EXIT = (0x000fea0003800000, 0x000000000000794d)   # hi, lo: EXIT
 # SUATOM.ADD.U32 R12, [R3], R12 on the 1D image whose handle is word 12 of c0 (AMapC0: image slot 1), as the game encodes it but unpredicated (PT)
 SUATOM = (0x002ea200001ee000, 0x00000c0c030c7593)
@@ -15,21 +16,32 @@ def inst(hi, lo): return struct.pack('<QQ', lo, hi)
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
 class Translated(unittest.TestCase):
-    def translate(self, code, **extra):
+    def translate(self, code, atomics=False, **extra):
         with tempfile.TemporaryDirectory(prefix='ampere_mem_') as d:
             work = Path(d); (work / 'k.bin').write_bytes(code)
             # c0 layout (QueryAmpereComputeC0Layout): no uniform or storage buffers, 3 texture handles from 0x10, image handles from 0x28 (word 12 = image slot 1), 0x40 bytes
-            job = [dict(key='k', stage='cs', arch='sm86', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], debug=True, nvn2_cs=extra.pop('nvn2_cs', [0, 0, 3, 0x40, 0]), **extra)]
+            stage = extra.pop('stage', 'cs')
+            nvn2_cs = extra.pop('nvn2_cs', [0, 0, 3, 0x40, 0] if stage == 'cs' else None)
+            job = [dict(key='k', stage=stage, arch='sm86', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, debug=True, **({'local': [32, 1, 1], 'nvn2_cs': nvn2_cs} if nvn2_cs is not None else {}), **extra)]
             (work / 'jobs.json').write_text(json.dumps(job))
             r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertTrue((work / 'k.spv').exists(), r.stdout + r.stderr)
+            self.res = json.loads((work / 'k.res.json').read_text())   # the translator's own report of the shader
             sys.path.insert(0, str(TOOLS)); import dmsh_geometry
             dmsh_geometry.flatten_sets(work / 'k.spv')
-            r = subprocess.run([str(TOOLS / 'spirv_cross_bin/spirv-cross'), '--msl', '--msl-version', '20300', '--msl-argument-buffers', '--msl-texture-buffer-native',
-                                str(work / 'k.spv')], capture_output=True, text=True)
+            r = subprocess.run([str(TOOLS / 'spirv_cross_bin/spirv-cross'), *dmsh_chain.CROSS_MSL, str(work / 'k.spv')], capture_output=True, text=True)
+            import dmsh_atomic   # with image atomics: the native-atomic checks and rewrites, as dmsh_build makes them (dmsh_atomic.py)
             self.assertEqual(r.returncode, 0, r.stderr)
-            return r.stdout
+            return dmsh_atomic.check_msl(r.stdout) if atomics else r.stdout
+
+    def refused(self, code):   # the translator's output for code it refuses
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'k.bin').write_bytes(code)
+            (Path(d) / 'jobs.json').write_text(json.dumps([dict(key='k', stage='cs', arch='sm86', code=str(Path(d) / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], nvn2_cs=[0, 0, 3, 0x40, 0])]))
+            r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(Path(d) / 'jobs.json'), d], capture_output=True, text=True)
+            self.assertFalse((Path(d) / 'k.spv').exists(), r.stdout + r.stderr)
+            return r.stdout + r.stderr
 
 
 class GuardedWrites(Translated):
@@ -55,6 +67,32 @@ class GuardedWrites(Translated):
     def test_uniform_handle_forms_translate(self):
         for code in ((0x000f4200081e0f04, 0x3000040702067f63), (0x000142000c1e03ff, 0x2000040400167f6c), (0x00014200001e0f12, 0x3800001002101364)):   # TLD4 and TXD through a uniform register, TLD4 through a register
             self.translate(inst(*code) + inst(*EXIT))
+
+    def test_a_computed_handle_reads_the_pools(self):
+        # R16 = c4[0] & 0x7fff | 0x10800000, a heap index clamped and ORed with sampler 0x108 (PRAGMATA's RE Engine materials), then TLD4 through R16: a handle no table holds, which
+        # BindlessElimination deleted (its result read 0); a sampled texture's ID indexes the texture pool whatever made it
+        mov, mask, sampler = (0x000fe20000000f00, 0x0100000000107a02), (0x000fe400078ec0ff, 0x00007fff10107812), (0x000fe400078efcff, 0x1080000010107812)
+        tld4 = (0x00014200001e0f12, 0x3800001002101364)   # write barrier 5, which the SUATOM after it waits on (it adds what the TLD4 read)
+        msl = self.translate(inst(*mov) + inst(*mask) + inst(*sampler) + inst(*tld4) + inst(0x020ea200001ee000, 0x00000c10030c7593) + inst(*EXIT))
+        self.assertIn('cb0_40000000', msl)   # the pool arrays (dmsh_build.py pool_arrays makes them pointers)
+        self.assertIn('gather(', msl)
+
+    def test_size_query_through_a_uniform_register_uses_descriptor_metadata(self):
+        # TXQ R10, UR6, R10 (0xf6f; PRAGMATA). The same handle can name a volume.
+        # Keep each queried component alive with an atomic add.
+        import dmsh_reflect
+        mov = (0x000fe20000000f00, 0x0100000000107a02)    # MOV R16, c[4][0]
+        mask_id = (0x000fe400078ec0ff, 0x00007fff10107812)    # R16 &= 0x7fff
+        r2ur = (0x000fe20000000000, 0x00000000100673c2)    # R2UR UR6, R16
+        for mask, query in ((1, 0), (4, 0), (8, 0), (4, 1)):
+            with self.subTest(mask=mask, query=query):
+                msl = self.translate(inst(*mov) + inst(*mask_id) + inst(*r2ur) +
+                                     inst(0x000f4200080000ff | mask << 8, 0x00000600ff0a7f6f | query << 62) +
+                                     inst(SUATOM[0] | 1 << 57, 0x00000c0a030c7593) + inst(*EXIT))  # wait for TXQ's scoreboard 5
+                self.assertRegex(msl, r'nvn_texture_query\s*\[\[id\(')
+                self.assertFalse(self.res['textures'])
+                binds = dmsh_reflect.reflect('test', 'cs', msl, self.res)
+                self.assertEqual([b['kind'] for b in binds if b['msl_name'] == 'nvn_texture_query'], ['tex_query'])
 
     def test_lod_query_handle_forms_translate(self):   # TMML through a uniform register and a register (Kirby Air Riders' 4,776 pixel shaders, as encoded there)
         for code in ((0x000f4200080002ff, 0x600004ff20277f69), (0x000f4200000002ff, 0x68000018141d736a)):
@@ -107,6 +145,117 @@ class GuardedWrites(Translated):
         msl = self.translate(b''.join(inst(*c) for c in code))
         self.assertIn('.gather(', msl)
         self.assertIn('cp_t_cb262147_10068006', msl)
+        self.assertFalse(any('Bindless handle' in n for n in self.res['notes']), self.res['notes'])
+
+    def test_bra_not_guard_and_nested_dominator_resolve_statically(self):
+        # Resident Evil Village 72fcce04571d9973: R49 holds a push-constant float c[24][0x1c] on the untaken path; under P6 it loads
+        # c[2][0x1b0] (separate texture slot 137) and ORs constant sampler 0x104, then BRA.!P6 guards the texture read (both directly
+        # and inside a nested P0 guard). Utils.FindLastOperation must match the BitwiseNot branch polarity and walk dominators so
+        # TryConvertBindless resolves the single static binding without synthesizing an unresolvable cb65560 push-constant texture.
+        mov_r49_c24 = (0x000fe20000000f00, (24 << 54) | (7 << 40) | (49 << 16) | 0x7a02)
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        mov_r49_c2_p6 = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x6a02)
+        or_r49_samp_p6 = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x6812)
+        bra_not_p6_2 = (0x000fea0003800000, 0x000000200000e947)
+        bra_not_p6_3 = (0x000fea0003800000, 0x000000300000e947)
+        tld4_pt = (0x000f4200001e0f0c, 0x38000031020e7364)
+        tld4_p0 = (0x000f4200001e0f0c, 0x38000031020e0364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        for label, code in (
+            ('direct_bra_not', (mov_r49_c24, isetp_p6, mov_r49_c2_p6, or_r49_samp_p6, bra_not_p6_2, tld4_pt, use, EXIT)),
+            ('nested_under_bra_not', (mov_r49_c24, isetp_p6, mov_r49_c2_p6, or_r49_samp_p6, bra_not_p6_3, isetp_p0, tld4_p0, use, EXIT)),
+        ):
+            with self.subTest(label=label):
+                msl = self.translate(b''.join(inst(*c) for c in code))
+                self.assertEqual(msl.count('.gather('), 1)
+                self.assertIn('cp_t_cb65538_3041006C', msl)
+                self.assertNotIn('cb65560', msl)
+                self.assertFalse(any('Bindless handle' in n for n in self.res['notes']), self.res['notes'])
+
+    def test_try_table_handle_ignores_non_handle_cbuf_banks(self):
+        # When guards genuinely differ so TryTableHandle runs on a phi carrying c[24][0x1c] alongside c[2][0x1b0] | 0x10400000,
+        # TryTableHandle must ignore non-handle banks (c[0], c[1], c[24]) and resolve only the valid c[2] texture handle.
+        mov_r49_c24 = (0x000fe20000000f00, (24 << 54) | (7 << 40) | (49 << 16) | 0x7a02)
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        mov_r49_c2_p6 = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x6a02)
+        or_r49_samp_p6 = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x6812)
+        tld4_p0 = (0x000f4200001e0f0c, 0x38000031020e0364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        msl = self.translate(b''.join(inst(*c) for c in (mov_r49_c24, isetp_p6, isetp_p0, mov_r49_c2_p6, or_r49_samp_p6, tld4_p0, use, EXIT)))
+        self.assertEqual(msl.count('.gather('), 1)
+        self.assertIn('cp_t_cb65538_3041006C', msl)
+        self.assertNotIn('cb65560', msl)
+        self.assertTrue(any('Bindless handle taken from the one constant buffer handle' in n for n in self.res['notes']), self.res['notes'])
+
+    def test_outer_guard_default_not_matched_past_inner_override(self):
+        # Resident Evil Requiem #4213: an outer guarded block (past BRA.!P6) initializes R49 to handle A (c[2][0x1b0]),
+        # then an inner @P0 branch overrides R49 with handle B (c[2][0x1b8]) before a downstream read still inside the outer
+        # block. Ssa.InsertPhi records the outer defining block (def.Block) in the inner phi; Utils.BlockConditionsMatch must
+        # not match a dominating outer block against itself and discard the inner override.
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        bra_not_p6_7 = (0x000fea0003800000, 0x000000700000e947)
+        mov_r49_a = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x7a02)
+        or_r49_samp = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x7812)
+        mov_r49_b_p0 = (0x000fe20000000f00, (2 << 54) | (0x6e << 40) | (49 << 16) | 0x0a02)
+        or_r49_samp_p0 = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x0812)
+        tld4_pt = (0x000f4200001e0f0c, 0x38000031020e7364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        msl = self.translate(b''.join(inst(*c) for c in (
+            isetp_p6, bra_not_p6_7, mov_r49_a, or_r49_samp, isetp_p0, mov_r49_b_p0, or_r49_samp_p0, tld4_pt, use, EXIT)))
+        self.assertEqual(msl.count('.gather('), 2)
+        self.assertIn('cp_t_cb65538_3041006C', msl)
+        self.assertIn('cp_t_cb65538_3041006E', msl)
+
+    def test_matched_arm_not_selected_past_nested_override(self):
+        # Under BRA.!P6 (a non-dominating arm), R49 is set to handle A (c[2][0x1b0]) and then a nested BRA.!P0 arm inside
+        # that branch overrides R49 to handle B (c[2][0x1b8]) before merging at the same phi. A later BRA.!P6 read must not
+        # collapse the phi to handle A alone because the P6 arm can reach the competing P0 override before the merge.
+        mov_r49_c24 = (0x000fe20000000f00, (24 << 54) | (7 << 40) | (49 << 16) | 0x7a02)
+        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
+        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
+        bra_not_p6_5 = (0x000fea0003800000, 0x000000500000e947)
+        mov_r49_a = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x7a02)
+        or_r49_samp = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x7812)
+        bra_not_p0_2 = (0x000fea0003800000, 0x0000002000008947)
+        mov_r49_b = (0x000fe20000000f00, (2 << 54) | (0x6e << 40) | (49 << 16) | 0x7a02)
+        bra_not_p6_2 = (0x000fea0003800000, 0x000000200000e947)
+        tld4_pt = (0x000f4200001e0f0c, 0x38000031020e7364)
+        use = (0x020ea200001ee000, 0x00000c0c030c7593)
+
+        msl = self.translate(b''.join(inst(*c) for c in (
+            mov_r49_c24, isetp_p6, isetp_p0, bra_not_p6_5, mov_r49_a, or_r49_samp, bra_not_p0_2, mov_r49_b, or_r49_samp,
+            bra_not_p6_2, tld4_pt, use, EXIT)))
+        self.assertEqual(msl.count('.gather('), 2)
+        self.assertIn('cp_t_cb65538_3041006C', msl)
+        self.assertIn('cp_t_cb65538_3041006E', msl)
+        self.assertNotIn('cb65560', msl)
+
+
+class GatherOffsets(Translated):
+    def test_runtime_per_texel_offsets_move_the_coordinates(self):
+        # MOV R16, c4[0]; MOV R17, c4[4]; TLD4.PTP R24, R6, R16. The atomic keeps a gather result live.
+        load0 = (0x000fe20000000f00, 0x0100000000107a02)
+        load1 = (0x000fe20000000f00, 0x0100010000117a02)
+        gather = (0x000f4600001e2f0e, 0x3000041006189b63)
+        # The depth-compare form has a third source in its second block, R18.
+        reference = (0x000fe20000000f00, 0x3f00000000127802)
+        gather_compare = (0x000f4600001e6f0e, 0x2000041006189b63)
+        use = (0x020ea200001ee000, 0x00000c18030c7593)
+        for call, body in (('.gather(', (gather,)), ('.gather_compare(', (reference, gather_compare))):
+            with self.subTest(call=call):
+                msl = self.translate(b''.join(inst(*op) for op in (load0, load1, *body, use, EXIT)))
+                self.assertIn('.get_width()', msl)
+                self.assertIn('.get_height()', msl)
+                self.assertEqual(msl.count(call), 4)
+                for line in msl.splitlines():
+                    if call in line:
+                        self.assertNotRegex(line, r', int2\((?!0\))')
 
 
 class Suatom(Translated):
@@ -115,21 +264,96 @@ class Suatom(Translated):
         self.assertIn('cp_i_cb3_C_r32ui', msl)
         self.assertIn('atomic_fetch_add', msl)
 
+    # The register forms (0x394, 0x396, 0x3a0; SULD / SUST 0x998..0x99e): the handle in Rc (64..72), read here from c[3][0] by a MOV as Orbitals' (Unreal Engine 5.6) global
+    # compute shaders read their ShaderPrint counter's (45389d82b79dbf0c +0x1850, its handle register R20 there). The handle names the binding as the bound form's word would
+    MOV_R12_C3 = (0x003fde0000000f00, 0x00c00000000c7a02)   # MOV R12, c[3][0]
+
+    def test_handle_in_a_register(self):   # SUATOM.ADD.U32 R12, [R12], R24 on a 1D buffer image, as the game encodes it with its handle in R12
+        msl = self.translate(inst(*self.MOV_R12_C3) + inst(0x00321e00001ee00c, 0x200000180c0c7394) + inst(*EXIT))
+        self.assertIn('atomic_fetch_add', msl)
+        self.assertIn('cp_i_cb3_', msl)   # bank 3, word 0: the binding the bound form names
+
+    def test_reduction_with_its_handle_in_a_register(self):   # SURED.OR.U32 above with its handle in R12 (0x3a0)
+        msl = self.translate(inst(*self.MOV_R12_C3) + inst(0x000fe2000310e00c, 0xa00000010800759f - 0x59f + 0x3a0) + inst(*EXIT))
+        self.assertIn('atomic_fetch_or', msl)
+        self.assertIn('cp_i_cb3_', msl)
+
+    def test_signed_buffer_image_reductions(self):
+        # SURED.D.1D_BUFFER.MIN/MAX.S32, with a negative value and the handle in R12.
+        code = inst(*self.MOV_R12_C3) + inst(0x000fe20000000f00, 0xfffffffe00077802)
+        code += inst(0x000fe2000090e20c, 0x20000007060073a0)
+        code += inst(0x000fe2000110e20c, 0x20000007060073a0) + inst(*EXIT)
+        msl = self.translate(code, atomics=True)
+        self.assertRegex(msl, r'texture_buffer<int, access::read_write> cp_i\w*_r32i')
+        for op in ('min', 'max'):
+            self.assertRegex(msl, rf'_r32i\.atomic_fetch_{op}\([^\n]*-2')
+
     def test_sured_takes_its_operation(self):   # SURED.OR.U32 as Yoshi and the Mysterious Book's compute shaders encode it, in bank 3
         self.assertIn('atomic_fetch_or', self.translate(inst(0x000fe2000310e000, 0xa0c002010800759f) + inst(*EXIT)))
-
-    def test_sured_u64_is_still_refused(self):   # the MAX.U64 of its Nanite shaders: no 64-bit image atomics here yet
-        code = inst(0x000fe2000110e400, 0xa0c002010800759f) + inst(*EXIT)
-        with tempfile.TemporaryDirectory() as d:
-            (Path(d) / 'k.bin').write_bytes(code)
-            (Path(d) / 'jobs.json').write_text(json.dumps([dict(key='k', stage='cs', arch='sm86', code=str(Path(d) / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], nvn2_cs=[0, 0, 3, 0x40, 0])]))
-            r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(Path(d) / 'jobs.json'), d], capture_output=True, text=True)
-        self.assertIn('SURED form', r.stdout + r.stderr)
 
     def test_add_u32_on_a_1d_image(self):
         msl = self.translate(inst(*SUATOM) + inst(*EXIT))
         self.assertIn('atomic_fetch_add', msl)   # native (the build's options) or through spirv-cross's buffer alias (these defaults)
+
+
+class DynamicImages(Translated):
+    """Non-atomic storage images whose handle cannot be traced to one constant-buffer word (from c2, a game UBO, or computed/memory values) index the image pool (1048576 entries)."""
+    SUST_3D_R12 = (0x000fe20000000f0c, (5 << 61) | (4 << 32) | 0x799c)     # SUST.P.3D [R0], R4, R12 (formatted, RGBA mask 0xf, handle in Rc=R12)
+    SUST_BUF_R12 = (0x000fe20000000f0c, (1 << 61) | (4 << 32) | 0x799c)    # SUST.P.1D_BUFFER [R0], R4, R12
+    SULD_3D_R12 = (0x000fe20000000f0c, (5 << 61) | (4 << 16) | 0x7998)     # SULD.P.3D R4, [R0], R12
+    P0 = (0x000fda0003f06070, 0x00c0060005007a0c)                          # P0 = R5 >= c3[0x18]
+    MOV_R12_C4 = (0x000fe20000000f00, 0x01000000000c7a02)                  # R12 = c4[0]
+    AND_R12 = (0x000fe400078ec0ff, 0x00007fff0c0c7812)                     # R12 = R12 & 0x7fff (computed handle, not a CB word)
+    MOV_R12_IMG0_P0 = (0x000fe20000000f00, 0x00000a00000c0a02)             # @P0  MOV R12, c0[0x28] (image slot 0 via AMapC0 -> c2)
+    MOV_R12_IMG1_NP0 = (0x000fe20000000f00, 0x00000c00000c8a02)            # @!P0 MOV R12, c0[0x30] (image slot 1 via AMapC0 -> c2)
+
+    def test_computed_3d_image_store_indexes_image_pool(self):
+        msl = self.translate(inst(*self.MOV_R12_C4) + inst(*self.AND_R12) + inst(*self.SUST_3D_R12) + inst(*EXIT))
+        self.assertIn('array<texture3d<float, access::write>, 1048576> cp_i3d_cb0_40000000_', msl)
+        sys.path.insert(0, str(TOOLS)); import dmsh_reflect, dmsh_abi as abi
+        rewritten = dmsh_reflect.pool_arrays(msl)
+        b = {e['msl_name']: e for e in dmsh_reflect.reflect('k', 'cs', rewritten, self.res)}
+        self.assertEqual(b['cp_i3d_cb0_40000000_']['kind'], abi.KIND_IMG_POOL)
+
+    def test_c2_picked_3d_image_store_indexes_image_pool(self):
+        # Picking between two c2 image slots at run time also uses the image pool (no tex_dyn_slots key needed)
+        msl = self.translate(inst(*self.P0) + inst(*self.MOV_R12_IMG0_P0) + inst(*self.MOV_R12_IMG1_NP0) + inst(*self.SUST_3D_R12) + inst(*EXIT))
+        self.assertIn('array<texture3d<float, access::write>, 1048576> cp_i3d_cb0_40000000_', msl)
+        self.assertNotIn(', 32> cp_i3d_cb0_40000000_', msl)
+
+    def test_buffer_image_store_indexes_image_pool_with_bias(self):
+        # Dynamic 1D buffer image (Persona 3 Reload's cp_ib_cb0_40000000_): pooled and rewritten to dm_buffer_write
+        msl = self.translate(inst(*self.MOV_R12_C4) + inst(*self.AND_R12) + inst(*self.SUST_BUF_R12) + inst(*EXIT))
+        self.assertIn('array<texture_buffer<float, access::write>, 1048576> cp_ib_cb0_40000000_', msl)
+        sys.path.insert(0, str(TOOLS)); import dmsh_reflect, dmsh_abi as abi
+        rewritten = dmsh_reflect.pool_arrays(msl)
+        self.assertIn('dm_buffer_write(', rewritten)
+        b = {e['msl_name']: e for e in dmsh_reflect.reflect('k', 'cs', rewritten, self.res)}
+        self.assertEqual(b['cp_ib_cb0_40000000_']['kind'], abi.KIND_IMG_POOL)
+
+    def test_readonly_image_load_indexes_image_pool(self):
+        # Read-only SULD through a computed handle: reflects as img_pool (not tex_pool)
+        msl = self.translate(inst(*self.MOV_R12_C4) + inst(*self.AND_R12) + inst(*self.SULD_3D_R12) + inst(SUATOM[0], 0x00000c04030c7593) + inst(*EXIT))
+        self.assertIn('array<texture3d<float>, 1048576> cp_i3d_cb0_40000000_', msl)
+        sys.path.insert(0, str(TOOLS)); import dmsh_reflect, dmsh_abi as abi
+        rewritten = dmsh_reflect.pool_arrays(msl)
+        self.assertNotIn('dm_pool_mark', rewritten)
+        b = {e['msl_name']: e for e in dmsh_reflect.reflect('k', 'cs', rewritten, self.res)}
+        self.assertEqual(b['cp_i3d_cb0_40000000_']['kind'], abi.KIND_IMG_POOL)
         self.assertIn('cp_i_tcb_4A_r32ui', msl)   # image slot 1 (c2 0x128), a 32-bit unsigned image
+
+    def test_image_load_takes_its_handle_from_a_uniform_register(self):
+        mov_handle = (0x000fe20000000000, 0x000000000c0473c2)   # R2UR UR4, R12
+        load = (0x000f6200081e0f00, 0x6000040002047f97)         # SULD.P.2D.IGN R4, [R2], UR4
+        consume = (0x020ea200001ee000, 0x00000c04030c7593)      # add R4 into a bound image after the load's barrier
+        msl = self.translate(b''.join(inst(*i) for i in (self.MOV_R12_C4, self.AND_R12, mov_handle, load, consume, EXIT)))
+        self.assertIn('array<texture2d<float>, 1048576> cp_i2d_cb0_40000000_', msl)
+
+    def test_image_store_takes_its_handle_from_a_uniform_register(self):
+        mov_handle = (0x000fe20000000000, 0x000000000c0473c2)   # R2UR UR4, R12
+        store = (0x0001e20008100f00, 0x6000040402007f9b)        # SUST.P.2D.IGN [R2], R4, UR4
+        msl = self.translate(b''.join(inst(*i) for i in (self.MOV_R12_C4, self.AND_R12, mov_handle, store, EXIT)))
+        self.assertIn('array<texture2d<float, access::write>, 1048576> cp_i2d_cb0_40000000_', msl)
 
     def test_images_come_after_the_separate_handles(self):   # 1 texture, 1 separate texture, 1 separate sampler from 0x10: word 12 (0x30) is image slot 1 still, past both tables (Star Fox's 1002069a331ceded)
         msl = self.translate(inst(*SUATOM) + inst(*EXIT), nvn2_cs=[0, 0, 1, 0x40, 0, 1, 1])
@@ -173,12 +397,22 @@ class Bmsk(Translated):
     def test_a_wrapping_mask_tests_only_their_sum(self):
         self.assertEqual(self.msl(self.WRAP).count('>= 32u'), 1)
 
+    def test_uniform_masks_use_uniform_sources_and_destination(self):
+        to_uniform = inst(0x000fe20000000000, 0x00000000030373c2) + inst(0x000fe20000000000, 0x00000000040473c2)
+        from_uniform = inst(0x000fe20000000f00, 0x0000000600037c02)   # MOV R3, UR6
+        for name, lo, expected_checks in (('register', 0x000000040306729b, 3), ('immediate', 0x000000070306789b, 1)):
+            with self.subTest(form=name):
+                mask = inst(0x000fe40008000000, lo)   # UBMSK UR6, UR3, UR4 or 7
+                msl = self.translate(self.MOVS + to_uniform + mask + from_uniform + inst(*SUATOM) + inst(*EXIT))
+                self.assertGreaterEqual(msl.count('>= 32u'), expected_checks)
+
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
 class PixelCovered(unittest.TestCase):
     """0x925 as Star Fox's quad efficiency views encode it (826168691af2e211 +0x0): 1 for a covered pixel, 0 for a helper invocation"""
     COVERED = (0x040e0200000e4000, 0x0000000000007925)
     OTHER = (0x040e0200000e8000, 0x0000000000007925)   # bits 78..80 = 2, not seen
+    SAMPLE = (0x040e0200000ec000, 0x0000000000007925)   # bits 78..80 = 3: the sample index
     SPH = struct.pack('<32I', *([0x000c5482] + [0] * 4 + [0xb0000000] + [0] * 12 + [0xf] + [0] * 13))   # the game's: writes colour 0
 
     def run_job(self, *ops):
@@ -189,7 +423,7 @@ class PixelCovered(unittest.TestCase):
             if not (work / 'k.spv').exists(): return None, r.stdout + r.stderr
             sys.path.insert(0, str(TOOLS)); import dmsh_geometry
             dmsh_geometry.flatten_sets(work / 'k.spv')
-            m = subprocess.run([str(TOOLS / 'spirv_cross_bin/spirv-cross'), '--msl', '--msl-version', '20300', '--msl-argument-buffers', str(work / 'k.spv')], capture_output=True, text=True)
+            m = subprocess.run([str(TOOLS / 'spirv_cross_bin/spirv-cross'), '--msl', '--msl-version', dmsh_chain.MSL_VERSION, '--msl-argument-buffers', str(work / 'k.spv')], capture_output=True, text=True)
             self.assertEqual(m.returncode, 0, m.stderr)
             return m.stdout, r.stdout + r.stderr
 
@@ -203,6 +437,61 @@ class PixelCovered(unittest.TestCase):
         msl, log = self.run_job(self.OTHER)
         self.assertIsNone(msl)
         self.assertIn('0x925 form 2', log)
+
+    def test_form_3_reads_the_sample_index(self):   # PRAGMATA's a689530d00090ebf +0x0 (into R2 there, R0 here: colour 0's x, so it stays)
+        msl, log = self.run_job(self.SAMPLE)
+        self.assertIsNotNone(msl, log)
+        self.assertIn('[[sample_id]]', msl)
+
+
+@unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
+class IpaAtOffset(unittest.TestCase):
+    """IPA at an offset from the pixel centre (location 2, the offset word in the second source register) and the barycentric coordinates a[0x3b4], as PRAGMATA's pixel
+    shader 4a9d4507eea6c837 reads them at the sample's position (+0x130: IPA R3, a[0x3b4], R5; R0 here, colour 0's x). The offset is the sample index here, which no
+    pass folds. What IPA.PASS reads is linear over the screen, so the value at the offset is the centre's plus the offset times its screen derivatives"""
+    run_job = PixelCovered.run_job
+    SPH = PixelCovered.SPH
+    SAMPLE_R5 = (0x040e0200000ec000, 0x0000000000057925)
+    BARY_AT = (0x000ee200000e20ed | 0x3f << 52, 0x0000000500007326)   # waits on every scoreboard: it reads the register just written
+    BARY = (0x000ee200000e00ed, 0x000000ff00007326)                   # the same read at the centre
+
+    def test_reads_the_centre_value_and_its_derivatives(self):
+        msl, log = self.run_job(self.SAMPLE_R5, self.BARY_AT)
+        self.assertIsNotNone(msl, log)
+        self.assertIn('[[barycentric_coord', msl)
+        self.assertRegex(msl, r'float (_\d+) = in\.gl_BaryCoordEXT\.x;\n\s*float (_\d+) = gl_FragCoord\.w;\n\s*float _\d+ = spvFMul\(\1, \2\);')   # over w, as a perspective attribute is read
+        self.assertRegex(msl, r'float (_\d+) = dfdx\((_\d+)\);\n\s*float (_\d+) = dfdy\(\2\);')
+        self.assertRegex(msl, r'int (_\d+) = as_type<int>\(_\d+\) << 20;\n\s*int _\d+ = \1 >> 28;')   # x: bits 8..11, signed
+        self.assertRegex(msl, r'int (_\d+) = as_type<int>\(_\d+\) << 4;\n\s*int _\d+ = \1 >> 28;')    # y: bits 24..27
+        self.assertIn('0.0625', msl)
+
+    def test_a_centre_read_takes_no_derivative(self):
+        msl, log = self.run_job(self.BARY)
+        self.assertIsNotNone(msl, log)
+        self.assertIn('[[barycentric_coord', msl)
+        self.assertNotIn('dfdx(', msl)
+
+    def test_fragcoord_xy_omits_render_scale_divide(self):   # static support_buffer sets render_scale[0] = 1.0f immutably (nvn_mtl.m)
+        pos_x = (0x000ee200000e0000 | (0x70 >> 2), 0x000000ff00007326)
+        msl, log = self.run_job(pos_x)
+        self.assertIsNotNone(msl, log)
+        self.assertIn('gl_FragCoord.x', msl)
+        self.assertNotIn('support_buffer', msl)
+
+
+@unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
+class ShadingRate(unittest.TestCase):
+    """S2UR of system register 0x84, the fragment's size in pixels (X in bits 8..15, Y in 16..23), as Nintendo Switch Sports Resort's sea shaders encode it (2271b2e0293b3c55 +0x2600):
+    the host shades every pixel, so 1 x 1. It read 0 as an unknown register, and the sea's colour, divided by the fragment's area, was NaN"""
+    run_job = PixelCovered.run_job
+    SPH = PixelCovered.SPH
+    S2UR = (0x000e220000008400, 0x00000000000479c3)   # S2UR UR4, SR 0x84
+    I2F_R0 = (0x03ffe20008201400, 0x0000000400007c45)   # I2F R0, UR4 as the game reads it (+0x2d90), waiting on every barrier: colour 0's x, 65792 for 1 x 1
+
+    def test_reads_one_by_one(self):
+        msl, log = self.run_job(self.S2UR, self.I2F_R0)
+        self.assertIsNotNone(msl, log)
+        self.assertIn('float(65792)', msl)   # 0 before (an unknown system register)
 
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
@@ -250,9 +539,21 @@ class Sured(Translated):
         self.assertIn('atomic_fetch_add', msl)
         self.assertIn('texture2d', msl)
 
+    def test_memory_order_and_eviction_priority(self):
+        # Pokémon Scarlet's Switch 2 program (3f474981ab7d7c14 +0x420): SURED.D.2D.MAX.U32.STRONG.SYS (77..80 = 0xa, op 2).
+        msl = self.translate(inst(0x004fe20001114000, 0x60804a000600759f) + inst(*EXIT))
+        self.assertIn('atomic_fetch_max', msl)
+        self.assertIn('texture2d', msl)
+        # Other SM80+ memory orders (.WEAK = 0x0, .STRONG.CTA = 0x5) and L2 eviction priorities (84..86 = 3, LastUse) also translate.
+        for hi in (0x000fe20000100000, 0x000fe2000010a000, 0x000fe2000030e000):
+            msl = self.translate(inst(hi, self.FORM[1]) + inst(*EXIT))
+            self.assertIn('atomic_fetch_add', msl)
+
     def test_another_form_is_refused(self):
-        with self.assertRaises(AssertionError) as e: self.translate(inst(0x000fe200001ee000, self.FORM[1]) + inst(*EXIT))
-        self.assertIn('SURED form', str(e.exception))
+        # Predicate dst (81..83 = 7), .BA byte-addressed (bit 72), and invalid op bit 90 (op >= 8) stay refused.
+        for hi in (0x000fe200001ee000, 0x000fe2000010e100, 0x000fe2000410e000):
+            with self.assertRaises(AssertionError) as e: self.translate(inst(hi, self.FORM[1]) + inst(*EXIT))
+            self.assertIn('SURED form', str(e.exception))
 
 
 class StageMemory(Translated):
@@ -278,16 +579,72 @@ class StageMemory(Translated):
     def test_input_is_at_its_offset(self):   # 0x10 + 0x20
         self.assertRegex(self.msl(self.INPUT, self.KEEP_R19), r'as_type<float>\(_\d+\[12\]\)')
 
+    def test_spilled_stage_input_uses_its_own_shared_memory_for_all_widths(self):
+        # With stage_input_words > 0, ISBERD modes 0x38 (B32), 0x34 (U16) and 0x30 (U8) read from dm_stage_in at byte offset [Ra + imm], separate from stage_memory.
+        for mode, offset, bits in ((0x38, 0x20, 32), (0x34, 0x22, 16), (0x30, 0x23, 8)):
+            read = (self.INPUT[0] & ~0xff00 | mode << 8, self.INPUT[1] & ~(0xffffff << 40) | offset << 40)
+            src = self.translate(inst(*read) + inst(*self.KEEP_R19) + inst(*EXIT),
+                                 stage_memory=[0, 0x10, 0x10, 0x400], stage_input_words=6976, shared=0x800)
+            self.assertIn('threadgroup spvUnsafeArray<uint, 512>', src)
+            self.assertIn('threadgroup spvUnsafeArray<uint, 6976>', src)
+            self.assertIn('[8]', src)   # 0x20 >> 2 = 8 (no stage[1] offset added)
+            if bits < 32:
+                self.assertRegex(src, rf'uint\(as_type<int>\(\w+\)\) >> uint\({(offset & 3) * 8}\)')
+                self.assertIn(f'& {(1 << bits) - 1};', src)
+
+    def test_subword_inputs_are_unsigned_and_keep_the_byte_offset(self):
+        # Fast Fusion reads packed U16 entries with mode 0x34. The high half of word 12 must stay unsigned, as must an U8 input at its own byte within the word.
+        for mode, offset, bits in ((0x34, 0x22, 16), (0x30, 0x23, 8)):
+            read = (self.INPUT[0] & ~0xff00 | mode << 8, self.INPUT[1] & ~(0xffffff << 40) | offset << 40)
+            src = self.msl(read, self.KEEP_R19)
+            self.assertIn('[12]', src)
+            self.assertRegex(src, rf'uint\(as_type<int>\(\w+\)\) >> uint\({(offset & 3) * 8}\)')
+            self.assertIn(f'& {(1 << bits) - 1};', src)
+
+    def test_subword_payload_stores_use_their_width(self):
+        for mode, bits in ((0xb4, 16), (0xb0, 8)):
+            write = (self.PAYLOAD[0] & ~0xff00 | mode << 8, self.PAYLOAD[1])
+            self.assertRegex(self.msl(write), rf'void dmsh_shared_store{bits}_\d+\(')
+
+    def test_subword_non_skew_output_read_keeps_offset(self):
+        # A U16 non-skew (0xb4) read at byte 0x202 reads the high half of word (0x120 + 0x202) >> 2 = 200 directly in stage memory.
+        read = (self.READBACK[0] & ~0xff00 | 0xb400, self.READBACK[1] & ~(0xffffff << 40) | 0x202 << 40)
+        src = self.translate(inst(*read) + inst(*self.KEEP_R8) + inst(*EXIT), stage_memory=[0, 0x10, 0x120, 0x400], shared=0x800)
+        self.assertIn('[200]', src)
+        self.assertIn('>> uint(16)', src)
+        self.assertIn('& 65535;', src)
+
     def test_word_store_goes_to_the_outputs(self):   # 0x120 + 0x80
         self.assertIn('0 + 416', self.msl(self.ATTRIBUTE))
+
+    READBACK = (0x000fe6000000f800, 0x00018000ff087923)   # ISBERD R8, [RZ + 0x180], mode 0xf8 (PRAGMATA 5aab38bb5ba67ef7 +0x1680, its base register made RZ): a position word read back
+    KEEP_R8 = (0x0041e8000000b800, 0x00001008ff007927)    # 0x927 [RZ + 0x10], R8, mode 0xb8
+
+    def test_an_attribute_word_is_read_back_from_the_outputs(self):   # 0x120 + 0x180 = word 168
+        self.assertRegex(self.msl(self.READBACK, self.KEEP_R8), r'as_type<float>\(_\d+\[168\]\)')
 
     def test_the_zero_count_is_left_out(self):   # threads are not in step on Metal: it could land after the real count, and the stage memory starts at zero
         without = self.msl(self.COUNT)
         with_zero = self.msl(self.COUNT_ZERO, self.COUNT)
-        self.assertEqual(without.count('atomic_compare_exchange'), with_zero.count('atomic_compare_exchange'))
+        self.assertEqual(without, with_zero)
+        self.assertIn('[256] =', without)   # 0x400 >> 2 = 256, big-endian 32-bit word 0 (count in byte 3)
+        self.assertIn('<< 24', without)
+
+    def test_packed_prim_word_store_byte_swaps_into_prim_word(self):   # mode 0x88 at [R5 + 7] (Kunitsu-Gami 53c9b74aa94e1ca8): four packed index bytes into (stage[3] + R5 + 7) >> 2
+        packed = (self.COUNT[0], (self.COUNT[1] & ~((0xffffff << 40) | (0xff << 24))) | (7 << 40) | (5 << 24))
+        src = self.msl(packed)
+        self.assertNotIn('atomic_compare_exchange', src)
+        self.assertIn('+ 1031', src)   # 0x400 + 7
+        self.assertIn('<< 24', src)
+        self.assertIn('>> uint(24)', src)
 
     def test_a_byte_goes_through_its_word_atomically(self):   # neighbouring threads write neighbouring bytes; the shader build makes the helper's loop one byte store (test_dmsh_shared_store.py)
         self.assertIn('atomic_compare_exchange', self.msl(self.INDEX))
+
+    def test_non_skew_output_stores_stay_in_their_own_area(self):   # mode 0xb8 in a mesh shader writes directly at stage[2] + addr (separate from 0xf8 SoA outputs; control +0x5c reserves space before prim)
+        mesh = self.translate(inst(*self.PAYLOAD) + inst(*EXIT), stage_memory=[0, 0x10, 0x120, 0x800], shared=0xa00)
+        self.assertIn('+ 304', mesh)   # 0x120 + 0x10 directly, with no AoS-to-SoA remap into 0xf8 vertex blocks
+        self.assertNotRegex(mesh, r'43691')
 
     def test_outside_a_task_or_mesh_shader_it_is_refused(self):
         with self.assertRaises(AssertionError) as e: self.translate(inst(*self.PAYLOAD) + inst(*EXIT))
@@ -295,16 +652,31 @@ class StageMemory(Translated):
 
 
 class BarrierMoves(Translated):
-    """BMOV around warp shuffles (Hyrule Warriors: Age of Imprisonment's pixel shaders 02e49c189b769074 and 49241cf469c76830): convergence barrier B15 to and
-    from R26, in the game's encodings. Per thread they do nothing, as the barriers they save do"""
+    """BMOV around warp shuffles (0xf55/0xf56: Hyrule Warriors: Age of Imprisonment) and nested convergence barriers (0x355/0x356: The Elder Scrolls IV:
+    Oblivion Remastered's cs_global compute shaders, e.g. bc0ba9935ea9a856): convergence barrier state saved to and restored from a register. Per thread
+    they do nothing, as the barriers they save do"""
     SAVE = (0x000fe20000000000, 0x000000001a0f7f55)      # +0x25c0
     RESTORE = (0x000fe40000100000, 0x000000001a0f7f56)   # +0x25d0
     RESTORE_PLAIN = (0x000fe40000000000, 0x000000001a0f7f56)
+    GPR_SAVE = (0x000e360000100000, 0x0000000000257355)     # BMOV.32.CLEAR R37, B0 (+0x3840)
+    GPR_RESTORE = (0x0011e20000000000, 0x0000002500007356)  # BMOV.32 B0, R37 (+0x3880)
 
     def test_no_effect_on_the_shader(self):
         plain = self.translate(inst(*SUATOM) + inst(*EXIT))
         moved = self.translate(inst(*self.SAVE) + inst(*self.RESTORE) + inst(*SUATOM) + inst(*self.RESTORE_PLAIN) + inst(*EXIT))
         self.assertEqual(moved, plain)
+        gpr_moved = self.translate(inst(*self.GPR_SAVE) + inst(*SUATOM) + inst(*self.GPR_RESTORE) + inst(*EXIT))
+        self.assertEqual(gpr_moved, plain)
+
+
+class Yield(Translated):
+    """YIELD (0x946) in Resident Evil 4's encoding, as its 21 compute shaders with it have it (after MEMBAR; ERRBAR, before a branch): per thread it does nothing"""
+    YIELD = (0x000fde0003800000, 0x0000000000007946)
+
+    def test_no_effect_on_the_shader(self):
+        plain = self.translate(inst(*SUATOM) + inst(*EXIT))
+        yielded = self.translate(inst(*SUATOM) + inst(*self.YIELD) + inst(*EXIT))
+        self.assertEqual(yielded, plain)
 
 
 class LdcIndexedBank(Translated):
@@ -426,6 +798,17 @@ class Shared(Translated):
         self.assertEqual(len(barriers), 2, msl)
         self.assertTrue(reads and barriers[0] < reads[0] and reads[-1] < barriers[1] < store, msl)
 
+    # ... and on macOS 27 (an M2 Pro) the second of them does not wait for the reads: the build's rewrite has both order device memory as well
+    # (dm/gfx/tests/test_dmsh_ldsm_barriers.py; Tears of the Kingdom - Switch 2 Edition's movie network wrote channels 10 and 11 of whole threadgroups wrong, elsewhere each run)
+    def test_the_build_s_rewrite_takes_both_brackets(self):
+        import dmsh_rewrite
+        msl = dmsh_rewrite.ldsm_barriers(self.msl(mov(3, 0x40), inst(*self.LDSM_MT88), sts(0x20, 20)))
+        barriers = [m.start() for m in re.finditer(re.escape(dmsh_rewrite.LDSM_BARRIER_DEVICE), msl)]
+        reads = [m.start() for m in re.finditer(r'spvSubgroupShuffle\(', msl)]
+        self.assertEqual(len(barriers), 2, msl)
+        self.assertNotIn(dmsh_rewrite.LDSM_BARRIER, msl)
+        self.assertTrue(reads and barriers[0] < reads[0] and reads[-1] < barriers[1], msl)
+
 
 class Pokopia(Translated):
     """Pokemon Pokopia's encodings, on the register the atomic reads: F2FP.MERGE_C (22,886 shaders), F2I from a half (1,067), MEMBAR with ERRBAR (144)"""
@@ -442,6 +825,12 @@ class Pokopia(Translated):
 
     def msl(self, *code):
         return self.translate(b''.join(inst(*c) for c in code) + inst(*SUATOM) + inst(*EXIT))
+
+    def test_fixed_uniform_reads_are_bare_and_counted(self):   # TranslationFlags.MetalUniformBounds: no comparison and no size table for reads at fixed offsets; the host gets how far they go (GitHub issue #2066)
+        sys.path.insert(0, str(TOOLS)); import dmsh_abi
+        msl = self.msl(self.MERGE_FIRST, self.MERGE_SECOND)   # c[3] words 6 and 5
+        self.assertNotIn('_c%d' % dmsh_abi.CBSIZE_BANK, msl)
+        self.assertEqual([c['fixed'] for c in self.res['cbufs'] if c['slot'] == 3], [28])
 
     def test_merge_shifts_c_into_the_high_half(self):   # word 6, converted first, ends in the high half; word 5 in the low one
         msl = self.msl(self.MERGE_FIRST, self.MERGE_SECOND)
@@ -464,7 +853,9 @@ class Pokopia(Translated):
     def test_1d_fetch_wraps_into_rows(self):   # a texture buffer in the slot is bound as rows of 16384 texels (nvn_mtl.m tbuf_as_2d); a 1D texture, one row, reads the same texel
         msl = self.msl(self.MERGE_FIRST, self.TLD_1D)
         self.assertRegex(msl, r'& 16383')
-        self.assertRegex(msl, r'>> uint\(14\)')
+        self.assertRegex(msl, r'>> 14u')
+        self.assertNotIn('<< 14u', msl)   # single 1D->2D split after c26 bias/width, no repack round-trip
+        self.assertNotIn('support_buffer', msl)   # static render_scale = 1.0f omitted
         self.assertRegex(msl, r'cp_t_tcb_8\.read\(uint2\(')   # slot 0's handle, c2 word 8, as a 2D texture
         self.assertNotIn('texture1d', msl)
 
@@ -502,13 +893,13 @@ class Pokopia(Translated):
         msl, a_lo, a_hi, b_lo, b_hi = self.hfma2_lanes(self.HFMA2_NH1)
         negated = re.search(rf'float (_\d+) = -{b_hi};', msl)
         self.assertTrue(negated, msl)
-        self.assertIn(f'fma({a_lo}, {negated.group(1)}, 0.0)', msl)   # low lane: A.lo * -B.hi
-        self.assertIn(f'fma({a_hi}, {b_lo}, 0.0)', msl)               # high lane: A.hi * B.lo
+        self.assertIn(f'fma(half({a_lo}), half({negated.group(1)}), half(0.0))', msl)   # low lane: A.lo * -B.hi
+        self.assertIn(f'fma(half({a_hi}), half({b_lo}), half(0.0))', msl)               # high lane: A.hi * B.lo
 
     def test_hfma2_without_nh1_keeps_the_lanes(self):
         msl, a_lo, a_hi, b_lo, b_hi = self.hfma2_lanes(self.HFMA2_PLAIN)
-        self.assertIn(f'fma({a_lo}, {b_lo}, 0.0)', msl)
-        self.assertIn(f'fma({a_hi}, {b_hi}, 0.0)', msl)
+        self.assertIn(f'fma(half({a_lo}), half({b_lo}), half(0.0))', msl)
+        self.assertIn(f'fma(half({a_hi}), half({b_hi}), half(0.0))', msl)
 
     # FSEL keeps each operand's modifiers (161,748 of the game's register forms negate B): "x or -x" from one register is how its character and prop lighting picks a sign
     FSEL_NEG_B = (0x000fe40000000000, 0x8000000c0c0c7208)   # FSEL R12, P0, R12, -R12
@@ -547,6 +938,131 @@ class Pokopia(Translated):
 
     def test_membar_orders_memory(self):
         self.assertRegex(self.msl(self.MEMBAR, self.ERRBAR), r'threadgroup_barrier|atomic_thread_fence')
+
+
+# SURED.D.2D.MAX.U64.STRONG.GPU.IGN [R0], R2 (PRAGMATA's visibility buffer, 336 shaders: 002292c6b1542bce +0x3510 has 0001e2000110e400600034020000059f, handle 0x34 and
+# predicated on P0), here unpredicated on the image whose handle is word 12 of c0 (image slot 1): coordinate R0, R1; value R2 (low word), R3 (high word). After uncraftablexd's PR #1801
+SURED_MAX_U64 = (0x0001e2000110e400, 0x60000c020000759f)
+SURED_MIN_U64 = (SURED_MAX_U64[0] & ~(0x1f << 23) | 1 << 23, SURED_MAX_U64[1])   # operation 87..91: 1 = MIN
+SURED_ADD_U64 = (SURED_MAX_U64[0] & ~(0x1f << 23), SURED_MAX_U64[1])            # 0 = ADD: Metal has no 64-bit texture add
+SURED64 = (mov(0, 5), mov(1, 2), mov(2, 0xffffffff), mov(3, 1), inst(*SURED_MAX_U64))
+
+
+class Sured64(Translated):
+    """64-bit image max / min: one texture2d<ulong> atomic on the rg32ui image, low word then high word (dmsh_atomic.wide_atomics, nvn_mtl.m pf_atomic)"""
+    def msl(self, *code):
+        return self.translate(b''.join(code) + inst(*EXIT), atomics=True)
+
+    def test_max_is_one_64_bit_texture_atomic(self):
+        msl = self.msl(*SURED64)
+        self.assertIn('texture2d<ulong, access::read_write> cp_i_tcb_4A_rg32ui', msl)
+        self.assertEqual(len(re.findall(r'\.atomic_max\(uint2\(\w+\), ulong4\(as_type<ulong>\(uint2\(4294967295u, 1u\)\)\)\);', msl)), 1)
+        self.assertNotIn('atomic_fetch', msl)
+
+    def test_bounds_guard_stays(self):   # IGN: outside the image nothing is written
+        self.assertRegex(self.msl(*SURED64), r'if \(all\(uint2\(\w+\) < uint2\(spvDescriptorSet0\.cp_i_tcb_4A_rg32ui\.get_width\(\), spvDescriptorSet0\.cp_i_tcb_4A_rg32ui\.get_height\(\)\)\)\)')
+
+    def test_min(self):
+        msl = self.msl(mov(0, 5), mov(1, 2), mov(2, 6), mov(3, 7), inst(*SURED_MIN_U64))
+        self.assertRegex(msl, r'\.atomic_min\(uint2\(\w+\), ulong4\(as_type<ulong>\(uint2\(6u, 7u\)\)\)\);')
+
+    def test_add_is_refused(self):
+        self.assertIn('Metal 64-bit image atomics', self.refused(b''.join((mov(0, 5), mov(1, 2), inst(*SURED_ADD_U64), inst(*EXIT)))))
+
+
+class Al2p(Translated):
+    AL2P = (0x000e300000000000, 0x0000bc0007107920)   # AL2P R16, R7, 0xbc as Metroid Prime 4: Beyond – Nintendo Switch 2 Edition's vertex shaders encode it (44,958 of them failed on it)
+    MOV_R7_C4 = (0x000fe20000000f00, 0x0100000000077a02)   # MOV R7, c4[0]
+    USE_R16 = (SUATOM[0] | 1 << 52, 0x00000c10030c7593)    # wait for AL2P's barrier 0, then atomically add R16 to the image so DCE keeps it
+
+    def test_adds_immediate_to_register(self):   # was "Ampere instruction 920 ... is not implemented"
+        msl = self.translate(inst(*self.MOV_R7_C4) + inst(*self.AL2P) + inst(*self.USE_R16) + inst(*EXIT))
+        self.assertRegex(msl, r'\+\s*188u?\b')
+
+    def test_rz_reads_as_zero(self):
+        al2p_rz = (self.AL2P[0], (self.AL2P[1] & ~(0xff << 24)) | 0xff << 24)
+        msl = self.translate(inst(*al2p_rz) + inst(*self.USE_R16) + inst(*EXIT))
+        self.assertRegex(msl, r'atomic_fetch_add[^\n]*\b188u?\b')
+
+    def test_feeds_physical_attribute_load_in_vertex_shader(self):
+        # Vertex shader: R7 = c4[0]; AL2P R16, R7, 0xbc; ALD.PHYS R4, a[R16]; AST a[0x70], R4; EXIT
+        sph = bytearray(0x80)
+        struct.pack_into('<I', sph, 0, 1 | 4 << 5 | 1 << 10)   # sph type 1, version 4, vertex stage (1)
+        sph[0x35] = 0xf0   # position output
+        ald_phys = (0x001fe20000002000, 0x000000ff10047321)    # ALD.PHYS R4, a[R16], wait barrier 0, bit 77 (phys)
+        ast_pos = (0x000fe200000000ff, 0x00007004ff007322)     # AST a[0x70], R4
+        code = bytes(sph) + inst(*self.MOV_R7_C4) + inst(*self.AL2P) + inst(*ald_phys) + inst(*ast_pos) + inst(*EXIT)
+        msl = self.translate(code, stage='vs', nvn2_cs=None)
+        self.assertIn('[[attribute(0)]]', msl)
+        self.assertRegex(msl, r'\+\s*188\b')
+        self.assertRegex(msl, r'-\s*128\b')
+        self.assertRegex(msl, r'_\d+\[int\(_\d+\)\]\[_\d+\]')
+
+
+class WideAtomics(unittest.TestCase):
+    """dmsh_atomic.wide_atomics on the shape SPIRV-Cross writes, and its refusals (no translator needed)"""
+    DECL = 'struct spvDescriptorSetBuffer0\n{\n    texture2d<uint, access::read_write> cp_i_tcb_4A_rg32ui [[id(0)]];\n};\n'
+    GUARD = '    if (all(uint2(_29) < uint2(spvDescriptorSet0.cp_i_tcb_4A_rg32ui.get_width(), spvDescriptorSet0.cp_i_tcb_4A_rg32ui.get_height())))\n    {\n'
+    PAIR = ('        uint _40 = spvDescriptorSet0.cp_i_tcb_4A_rg32ui.atomic_fetch_max(uint2(_29), uint(_12)).x;\n'
+            '        uint _41 = spvDescriptorSet0.cp_i_tcb_4A_rg32ui.atomic_fetch_max(uint2(_29), as_type<uint>(f(_13, 2))).x;\n')
+
+    def wide(self, body):
+        sys.path.insert(0, str(TOOLS)); import dmsh_atomic
+        return dmsh_atomic.wide_atomics(self.DECL + self.GUARD + body + '    }\n')
+
+    def test_pair(self):
+        out = self.wide(self.PAIR)
+        self.assertIn('texture2d<ulong, access::read_write> cp_i_tcb_4A_rg32ui', out)
+        self.assertIn('spvDescriptorSet0.cp_i_tcb_4A_rg32ui.atomic_max(uint2(_29), ulong4(as_type<ulong>(uint2(uint(_12), as_type<uint>(f(_13, 2))))));', out)
+        self.assertNotIn('atomic_fetch', out)
+
+    def test_a_lone_32_bit_atomic_fails(self):
+        with self.assertRaisesRegex(ValueError, 'not the translator'):
+            self.wide(self.PAIR.split('\n')[0] + '\n')
+
+    def test_halves_on_different_texels_fail(self):
+        with self.assertRaisesRegex(ValueError, 'different texels'):
+            self.wide(self.PAIR.replace('(uint2(_29), as_type', '(uint2(_30), as_type'))
+
+    def test_another_access_fails(self):
+        with self.assertRaisesRegex(ValueError, 'accesses of a 64-bit atomic image'):
+            self.wide(self.PAIR + '        uint4 _50 = spvDescriptorSet0.cp_i_tcb_4A_rg32ui.read(uint2(_29));\n')
+
+    def test_32_bit_images_are_left_alone(self):
+        sys.path.insert(0, str(TOOLS)); import dmsh_atomic
+        src = self.DECL.replace('rg32ui', 'r32ui') + '        uint _40 = spvDescriptorSet0.cp_i_tcb_4A_r32ui.atomic_fetch_max(uint2(_29), 1u).x;\n'
+        self.assertEqual(dmsh_atomic.wide_atomics(src), src)
+
+    def test_bindless_array_pair(self):
+        sys.path.insert(0, str(TOOLS)); import dmsh_atomic
+        src = (
+            'struct spvDescriptorSetBuffer0\n{\n'
+            '    array<texture2d<uint, access::read_write>, 1048576> cp_i2d_cb0_40000000_rg32ui [[id(0)]];\n'
+            '};\n'
+            '    if (all(uint2(_29) < uint2(spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].get_width(), spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].get_height())))\n    {\n'
+            '        uint _40 = spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].atomic_fetch_max(uint2(_29), uint(_12)).x;\n'
+            '        uint _41 = spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].atomic_fetch_max(uint2(_29), uint(_13)).x;\n'
+            '    }\n'
+        )
+        out = dmsh_atomic.wide_atomics(src)
+        self.assertIn('array<texture2d<ulong, access::read_write>, 1048576> cp_i2d_cb0_40000000_rg32ui', out)
+        self.assertIn('spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].atomic_max(uint2(_29), ulong4(as_type<ulong>(uint2(uint(_12), uint(_13)))));', out)
+        self.assertNotIn('atomic_fetch', out)
+
+
+class Uldg(Translated):
+    """Ampere ULDG (0x8b8): uniform 64-bit global load with zero-out uniform predicate and URd == URa (Assassin's Creed Shadows)."""
+    def test_zero_predicated_load_reads_address_before_zeroing_urd(self):
+        # ULDC.64 UR4, c[3][0x10] (storage buffer base address pair); ULDG.U32 UR4, [UR4 + 0x10], !UP0 (bit 91 set, size=U32=4 at 73..76, !UP0 at 87..90);
+        # IADD3 R12, RZ, UR4, RZ; SUATOM.ADD.U32 R12, [R3], R12 so DCE keeps the load and zeroing branch.
+        uldc64 = (0x000fe20000000a00, 0x00c0040000047ab9)
+        uldg_lo = 0x78b8 | (4 << 16) | (4 << 24) | (0x10 << 32)
+        uldg_hi = 0x000fe20000000000 | (4 << 9) | (1 << 27) | (8 << 23)
+        iadd_ur4 = (0x000fe20007ffe0ff, 0x00000004ff0c7c10)
+        use_r12 = (SUATOM[0], 0x00000c0c030c7593)
+        msl = self.translate(inst(*uldc64) + inst(uldg_hi, uldg_lo) + inst(*iadd_ur4) + inst(*use_r12) + inst(*EXIT))
+        self.assertIn('atomic_fetch_add', msl)
+        self.assertRegex(msl, r'_m0\[[^\]]*\b4\b')
 
 
 if __name__ == '__main__':
