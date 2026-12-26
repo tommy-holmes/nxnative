@@ -301,6 +301,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     [defaults setObject:@1 forKey:@"DmPadLayout"];
     [self setHarnessControllers:@[] notification:GCControllerDidDisconnectNotification];
     [self setHarnessKeyboard:nil notification:GCKeyboardDidDisconnectNotification object:nil];
+    setenv("DM_MENU_BUTTON", "dim", 1);   // as the harness app: the gear always hit-testable (testMenuButtonDoubleTap checks the default)
     duo_harness_clear();
 }
 
@@ -612,6 +613,75 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertEqual(input.touch_count, 0);
 }
 
+- (void)testPictureFillCoversTheLandscapeViewWithoutStretching {
+    XCTAssertTrue(dm_picture_fill("fill"));
+    XCTAssertFalse(dm_picture_fill("fit"));
+    XCTAssertFalse(dm_picture_fill("stretch"));
+    XCTAssertFalse(dm_picture_fill(NULL), @"Unset keeps Fit");
+    XCTAssertFalse(dm_picture_fill(""));
+    const CGRect sizes[] = {CGRectMake(0, 0, 844, 390), CGRectMake(0, 0, 932, 430), CGRectMake(0, 0, 1024, 768), CGRectMake(0, 0, 1280, 720)};
+    for (NSUInteger i = 0; i < 4; i++) {
+        CGRect bounds = sizes[i];
+        DmLayout fit = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+        DmLayout fill = dm_layout_picture(fit, bounds, YES, DM_PICTURE_16_9);
+        XCTAssertTrue(CGRectEqualToRect(dm_layout_picture(fit, bounds, NO, DM_PICTURE_16_9).game, fit.game), @"Fit leaves the layout as it was");
+        XCTAssertFalse(fill.separated);
+        XCTAssertTrue(CGRectEqualToRect(fill.controls, bounds), @"The touch controls keep the full view");
+        XCTAssertEqualWithAccuracy(fill.game.size.width / fill.game.size.height, 16.0 / 9.0, 0.0001, @"Fill scales, never stretches");
+        XCTAssertTrue(CGRectContainsRect(CGRectInset(fill.game, -0.001, -0.001), bounds), @"Fill covers the whole view");
+        XCTAssertEqualWithAccuracy(CGRectGetMidX(fill.game), CGRectGetMidX(bounds), 0.001);
+        XCTAssertEqualWithAccuracy(CGRectGetMidY(fill.game), CGRectGetMidY(bounds), 0.001);
+    }
+    CGRect wide = dm_aspect_fill(CGRectMake(0, 0, 844, 390), DM_PICTURE_16_9);
+    XCTAssertEqualWithAccuracy(CGRectGetMinY(wide), -42.375, 0.001, @"A wide iPhone crops the top and the bottom");
+    CGRect pad = dm_aspect_fill(CGRectMake(0, 0, 1024, 768), DM_PICTURE_16_9);
+    XCTAssertEqualWithAccuracy(CGRectGetMinX(pad), -170.667, 0.001, @"A 4:3 iPad crops the sides");
+    XCTAssertTrue(CGRectIsEmpty(dm_aspect_fill(CGRectZero, DM_PICTURE_16_9)));
+}
+
+- (void)testPictureFillAndStretchKeepPortraitAndTabletopSplitsFitted {
+    CGRect portrait = CGRectMake(0, 0, 390, 844);
+    DmLayout split = dm_layout(portrait, UIEdgeInsetsMake(59, 0, 34, 0), NO, CGRectNull, DM_PICTURE_16_9);
+    XCTAssertTrue(split.separated);
+    XCTAssertTrue(CGRectEqualToRect(dm_layout_picture(split, portrait, YES, DM_PICTURE_16_9).game, split.game), @"Portrait keeps the picture fitted above the controls");
+    XCTAssertTrue(CGRectEqualToRect(dm_layout_stretch(split, portrait).game, split.game), @"Stretch too");
+    CGRect landscape = CGRectMake(0, 0, 844, 390);
+    DmLayout tabletop = dm_layout(landscape, UIEdgeInsetsZero, YES, CGRectMake(0, 180, 844, 24), DM_PICTURE_16_9);
+    XCTAssertTrue(tabletop.separated);
+    XCTAssertTrue(CGRectEqualToRect(dm_layout_picture(tabletop, landscape, YES, DM_PICTURE_16_9).game, tabletop.game), @"Tabletop keeps the picture fitted in its half");
+    XCTAssertTrue(CGRectEqualToRect(dm_layout_stretch(tabletop, landscape).game, tabletop.game));
+}
+
+- (void)testPictureFillAndStretchTouchesFollowThePicture {
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    DmLayout fill = dm_layout_picture(dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9), bounds, YES, DM_PICTURE_16_9);
+    CGPoint top = dm_game_touch_point(fill.game, CGPointMake(422, 0));
+    XCTAssertEqualWithAccuracy(top.y, 42.375 / 474.75, 0.001, @"The view's top edge is below the cropped top of the picture");
+    UIView *pad = [self padForLayout:fill bounds:bounds];
+    [pad setValue:@YES forKey:@"tap"];
+    DuoFakeTouch *game = [self touchAt:CGPointMake(300, 150) time:1];
+    [self beginTouches:@[game] onPad:pad];
+    DuoHarnessInput input = duo_harness_input();
+    XCTAssertEqual(input.touch_count, 1);
+    XCTAssertEqualWithAccuracy(input.touches[0].x, 300 / 844.0, 0.001);
+    XCTAssertEqualWithAccuracy(input.touches[0].y, (150 + 42.375) / 474.75, 0.001, @"Fill: normalized on the scaled picture, not the view");
+    [self endTouches:@[game] onPad:pad cancelled:NO];
+
+    XCTAssertTrue(dm_picture_stretch("stretch")); XCTAssertFalse(dm_picture_stretch("fill")); XCTAssertFalse(dm_picture_stretch(NULL));
+    DmLayout stretch = dm_layout_stretch(dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9), bounds);
+    XCTAssertTrue(CGRectEqualToRect(stretch.game, bounds), @"Stretch: the picture is the whole view");
+    UIView *stretchPad = [self padForLayout:stretch bounds:bounds];
+    [stretchPad setValue:@YES forKey:@"tap"];
+    DuoFakeTouch *corner = [self touchAt:CGPointMake(30, 360) time:2];   // outside the fitted 16:9 picture (x 75 to 769), inside the stretched one
+    [self beginTouches:@[corner] onPad:stretchPad];
+    input = duo_harness_input();
+    XCTAssertEqual(input.touch_count, 1, @"A touch beside where Fit's bars were reaches the game");
+    XCTAssertEqualWithAccuracy(input.touches[0].x, 30 / 844.0, 0.001);
+    XCTAssertEqualWithAccuracy(input.touches[0].y, 360 / 390.0, 0.001, @"Stretch: normalized on the view");
+    [self endTouches:@[corner] onPad:stretchPad cancelled:NO];
+    XCTAssertEqual(duo_harness_input().touch_count, 0);
+}
+
 - (void)testTallerPictureFillsAScreenOfItsShape {
     // A sized vi::CreateLayer at 1920x1344 fills an unfolded iPhone Duo's matching landscape view
     CGFloat tall = 1920.0 / 1344.0;
@@ -858,11 +928,11 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         if (savedMode) setenv("DM_MENU_BUTTON", savedMode.UTF8String, 1);
         else unsetenv("DM_MENU_BUTTON");
     }];
-    unsetenv("DM_MENU_BUTTON");
+    setenv("DM_MENU_BUTTON", "dim", 1);
     CGRect bounds = CGRectMake(0, 0, 844, 390);
     DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
 
-    // Dimmed (default): dims to 25%, stays hit-testable, brightens on gear touch/menu/drag, ignores pad touches.
+    // Dimmed: dims to 25%, stays hit-testable, brightens on gear touch/menu/drag, ignores pad touches.
     UIView *pad = [self padForLayout:layout bounds:bounds];
     UIButton *menu = [self menuButtonInPad:pad];
     XCTAssertFalse(menu.hidden);
@@ -928,6 +998,61 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertTrue(hiddenMenu.hidden, @"Off stays hidden after a touch");
 }
 
+- (void)testMenuButtonDoubleTap {
+    const char *mode = getenv("DM_MENU_BUTTON");
+    NSString *savedMode = mode ? [NSString stringWithUTF8String:mode] : nil;
+    [self addTeardownBlock:^{
+        if (savedMode) setenv("DM_MENU_BUTTON", savedMode.UTF8String, 1);
+        else unsetenv("DM_MENU_BUTTON");
+        duo_harness_set_web_touch(0);
+    }];
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+    for (int explicit = 0; explicit < 2; explicit++) {   // the default (unset) and DM_MENU_BUTTON=tap
+        if (explicit) setenv("DM_MENU_BUTTON", "tap", 1); else unsetenv("DM_MENU_BUTTON");
+        UIView *pad = [self padForLayout:layout bounds:bounds];
+        UIButton *menu = [self menuButtonInPad:pad];
+        XCTAssertFalse(menu.hidden);
+        XCTAssertEqual(menu.alpha, 0, @"Double-tap starts with the gear hidden");
+        XCTAssertEqual([pad hitTest:menu.center withEvent:nil], pad, @"The hidden gear takes no hit");
+        DuoFakeTouchEvent *first = [DuoFakeTouchEvent new]; first.fakeTime = 10.0;
+        XCTAssertEqual([pad hitTest:menu.center withEvent:first], pad);
+        XCTAssertEqual([pad hitTest:menu.center withEvent:first], pad, @"UIKit may hit-test one touch twice");
+        XCTAssertEqual(menu.alpha, 0, @"One tap does not show it");
+        DuoFakeTouchEvent *second = [DuoFakeTouchEvent new]; second.fakeTime = 10.25;
+        XCTAssertEqual([pad hitTest:menu.center withEvent:second], pad, @"The revealing touch does not open the menu");
+        XCTAssertEqual(menu.alpha, 1, @"A double-tap where the gear is shows it");
+        XCTAssertEqual([pad hitTest:menu.center withEvent:second], pad, @"Repeated hit-tests for the revealing event still skip the menu");
+        DuoFakeTouchEvent *open = [DuoFakeTouchEvent new]; open.fakeTime = 11.0;
+        XCTAssertEqual([pad hitTest:menu.center withEvent:open], menu, @"The next tap opens the shown gear");
+        [pad fadeMenu];
+        XCTAssertEqual(menu.alpha, 0, @"It hides again after its idle seconds");
+
+        DuoFakeTouchEvent *slow1 = [DuoFakeTouchEvent new]; slow1.fakeTime = 20.0;
+        DuoFakeTouchEvent *slow2 = [DuoFakeTouchEvent new]; slow2.fakeTime = 20.6;
+        [pad hitTest:menu.center withEvent:slow1]; [pad hitTest:menu.center withEvent:slow2];
+        XCTAssertEqual(menu.alpha, 0, @"Two slow taps do not show it");
+        CGPoint away = CGPointMake(menu.center.x, menu.center.y + 120);
+        DuoFakeTouchEvent *away1 = [DuoFakeTouchEvent new]; away1.fakeTime = 30.0;
+        DuoFakeTouchEvent *away2 = [DuoFakeTouchEvent new]; away2.fakeTime = 30.2;
+        [pad hitTest:away withEvent:away1]; [pad hitTest:away withEvent:away2];
+        XCTAssertEqual(menu.alpha, 0, @"A double-tap elsewhere does not show it");
+
+        DuoFakeTouch *game = [self touchAt:CGPointMake(422, 200) time:31];   // a game touch between the two taps on the gear keeps the gear hidden
+        [self beginTouches:@[game] onPad:pad]; [self endTouches:@[game] onPad:pad cancelled:NO];
+        XCTAssertEqual(menu.alpha, 0, @"Touches elsewhere leave it hidden");
+
+        duo_harness_set_web_touch(1);   // a web page over the picture takes every touch no control takes, the pad never sees them
+        DuoFakeTouchEvent *web1 = [DuoFakeTouchEvent new]; web1.fakeTime = 40.0;
+        DuoFakeTouchEvent *web2 = [DuoFakeTouchEvent new]; web2.fakeTime = 40.2;
+        XCTAssertNil([pad hitTest:menu.center withEvent:web1], @"The first tap goes to the web page");
+        XCTAssertNil([pad hitTest:menu.center withEvent:web2], @"So does the second");
+        XCTAssertEqual(menu.alpha, 1, @"and the double-tap still shows the gear over the web page");
+        duo_harness_set_web_touch(0);
+        [pad fadeMenu];
+    }
+}
+
 - (void)testMenuButtonDragGeometryOverlapSnapAndPersistence {
     const char *mode = getenv("DM_MENU_BUTTON");
     NSString *savedMode = mode ? [NSString stringWithUTF8String:mode] : nil;
@@ -939,7 +1064,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         if (savedIgnore) setenv("DM_SAVED_CHOICES", savedIgnore.UTF8String, 1);
         else unsetenv("DM_SAVED_CHOICES");
     }];
-    unsetenv("DM_MENU_BUTTON");
+    setenv("DM_MENU_BUTTON", "dim", 1);
     unsetenv("DM_SAVED_CHOICES");
     CGRect bounds = CGRectMake(0, 0, 844, 390);
     DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
@@ -1117,7 +1242,8 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
                   && dm_setting_live("DM_AUDIO_MUTE", NULL)
                   && dm_setting_live("DM_SHOW_FPS", NULL) && dm_setting_live("DM_TOUCH_HAPTICS", NULL)
                   && dm_setting_live("DM_VIEWPORT_CUSTOM", NULL) && dm_setting_live("DM_VIEWPORT_SCALE", NULL)
-                  && dm_setting_live("DM_VIEWPORT_X", NULL) && dm_setting_live("DM_VIEWPORT_Y", NULL));
+                  && dm_setting_live("DM_VIEWPORT_X", NULL) && dm_setting_live("DM_VIEWPORT_Y", NULL)
+                  && dm_setting_live("DM_PICTURE_FIT", NULL));
     XCTAssertFalse(dm_setting_live("DM_MENU_BUTTON", NULL), @"The gear opens the menu, so the menu cannot offer to hide it");
     XCTAssertFalse(dm_setting_live("DM_LANG", NULL), @"A setting the game reads once at start is not offered");
     XCTAssertFalse(dm_setting_live("DM_FPS_TARGET", NULL));
@@ -1137,6 +1263,19 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         DmLayout fit = dm_layout(landscape, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
         XCTAssertTrue(DuoRectsMatch(game.frame, fit.game));
 
+        // Picture: Fill and Stretch apply at once, and the present stretches only while the view covers the screen (mtl_present_stretch)
+        XCTAssertTrue(dm_setting_live("DM_PICTURE_FIT", NULL));
+        dm_setting_live("DM_PICTURE_FIT", "fill"); [root.view layoutIfNeeded];
+        XCTAssertTrue(DuoRectsMatch(game.frame, dm_layout_picture(fit, landscape, YES, DM_PICTURE_16_9).game), @"Fill: %@", NSStringFromCGRect(game.frame));
+        XCTAssertEqual(duo_harness_present_stretch(), 0);
+        dm_setting_live("DM_PICTURE_FIT", "stretch"); [root.view layoutIfNeeded];
+        XCTAssertTrue(DuoRectsMatch(game.frame, landscape), @"Stretch: %@", NSStringFromCGRect(game.frame));
+        XCTAssertEqual(duo_harness_present_stretch(), 1);
+        dm_setting_live("DM_PICTURE_FIT", "fit"); [root.view layoutIfNeeded];
+        XCTAssertTrue(DuoRectsMatch(game.frame, fit.game), @"and Fit brings the bars back: %@", NSStringFromCGRect(game.frame));
+        XCTAssertEqual(duo_harness_present_stretch(), 0);
+        dm_setting_live("DM_PICTURE_FIT", "stretch");   // Custom viewport replaces it: the view keeps the picture's shape, so the present does not stretch
+
         dm_setting_live("DM_VIEWPORT_CUSTOM", "1");
         dm_setting_live("DM_VIEWPORT_SCALE", "0.60");
         dm_setting_live("DM_VIEWPORT_X", "1.00");
@@ -1144,6 +1283,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         [root.view layoutIfNeeded];
         DmLayout custom = dm_layout_custom_picture(fit, landscape, 0.6, 1, -1);
         XCTAssertTrue(DuoRectsMatch(game.frame, custom.game));
+        XCTAssertEqual(duo_harness_present_stretch(), 0, @"Custom viewport, not Stretch");
 
         // Verify touch mapping updates to the live-adjusted viewport and ignores the surrounding margin.
         [pad setValue:@YES forKey:@"tap"];
@@ -1170,6 +1310,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         [self endTouches:@[after] onPad:pad cancelled:NO];
         [pad setValue:@NO forKey:@"tap"];
     } @finally {
+        dm_setting_live("DM_PICTURE_FIT", "fit");
         dm_setting_live("DM_VIEWPORT_CUSTOM", "0");
         dm_setting_live("DM_VIEWPORT_SCALE", "1.00");
         dm_setting_live("DM_VIEWPORT_X", "0");

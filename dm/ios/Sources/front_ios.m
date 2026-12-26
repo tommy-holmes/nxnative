@@ -124,6 +124,7 @@ static CGFloat picture_number(const char *value, CGFloat fallback) {
     return end != value && !*end && isfinite(n) ? n : fallback;
 }
 static CGFloat g_picture_aspect = DM_PICTURE_16_9;   // the presented picture's width / height (front_picture_shape); main thread
+void mtl_present_stretch(int on);   // nvn_mtl.h: Picture Stretch draws the picture over the whole canvas
 static void launcher_done(void) { [g_root startGame]; }
 @implementation DmRootVC
 - (void)loadView { self.view = [DmRootView new]; }
@@ -247,6 +248,7 @@ static void launcher_done(void) { [g_root startGame]; }
     else if (!onTV)
         layout = dm_layout_picture(layout, b, self.fill, g_picture_aspect);
     if (!onTV) self.game.frame = layout.game;
+    mtl_present_stretch(!onTV && self.stretch && !self.customPicture && !layout.separated);   // the game view covers the screen only then; elsewhere it keeps the picture's shape
     layout.topSafeOnly = duoPortrait;
     NSString *line = [NSString stringWithFormat:@"%@, hinge %ld%s, divisions %@, picture %@, controls %@", onTV ? @"pad only (picture on the TV)" : layout.separated ? @"split" : layout.customPicture ? @"overlay, Custom" : self.fill ? @"overlay, Fill" : self.stretch ? @"overlay, Stretch" : @"overlay",
                       (long)self.hingeStatus, self.partiallyOpen ? " (half open)" : "", regionLog, NSStringFromCGRect(layout.game), NSStringFromCGRect(layout.controls)];

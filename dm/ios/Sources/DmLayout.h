@@ -92,16 +92,16 @@ static inline DmLayout dm_layout_custom_picture(DmLayout l, CGRect b, CGFloat sc
 }
 
 // Fill covers the full view only in the overlay layout (landscape). A portrait or tabletop split keeps the picture fitted in its
-// area above the controls, where cropping a small picture would cost more than the bars.
+// area above the controls, where cropping a small picture would cost more than the bars; with the picture on a TV (no picture here) nothing changes.
 static inline DmLayout dm_layout_picture(DmLayout l, CGRect b, BOOL fill, CGFloat aspect) {
-    if (fill && !l.separated && !CGRectIsEmpty(b)) l.game = dm_aspect_fill(b, aspect);
+    if (fill && !l.separated && !CGRectIsEmpty(l.game) && !CGRectIsEmpty(b)) l.game = dm_aspect_fill(b, aspect);
     return l;
 }
 
-// Stretch (DM_PICTURE_FIT=stretch): the whole picture over the whole view, its shape not kept and nothing cropped (nvn_mtl.m present_viewport draws it over the whole canvas).
+// Stretch (DM_PICTURE_FIT=stretch): the whole picture over the whole view, its shape not kept and nothing cropped (front_ios.m tells the present, nvn_mtl.m mtl_present_stretch, to draw it over the whole canvas).
 // Like Fill, only in the overlay layout; a portrait or tabletop split keeps the picture fitted.
 static inline DmLayout dm_layout_stretch(DmLayout l, CGRect b) {
-    if (!l.separated && !CGRectIsEmpty(b)) l.game = b;
+    if (!l.separated && !CGRectIsEmpty(l.game) && !CGRectIsEmpty(b)) l.game = b;
     return l;
 }
 

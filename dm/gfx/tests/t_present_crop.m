@@ -599,6 +599,32 @@ int main(int argc, char **argv) { @autoreleasepool {
         g_present_n=32;
         EXPECT("same size reuses its scaler",PRESENT_METALFX,check_present_resize(big,192,96));
         EXPECT("reuse makes no new scaler",2,g_fx_present.made);
+        {   // iOS Picture Stretch (mtl_present_stretch, front_ios.m while the game view covers the screen): the square picture over the whole 2:1 canvas, no bars,
+            // through MetalFX scaled unevenly (4x across, 2x down) on Metal 4 and bilinearly on the classic present; off again, the bars come back
+            mtl_present_stretch(1);
+            MTLViewport vp=present_viewport(64,64,W,H);
+            EXPECT("Stretch: the viewport is the whole canvas",1,vp.originX==0&&vp.originY==0&&vp.width==W&&vp.height==H);
+            id<MTLBuffer> rb=[g_dev newBufferWithLength:W*H*4 options:MTLResourceStorageModeShared];
+            for (int m4=1;m4>=0;m4--) {
+                if (m4) EXPECT("Stretch: Metal 4 present through MetalFX",PRESENT_METALFX,present_offscreen_wait(big,whole,out));
+                else { id<MTLCommandBuffer> cb=[g_q commandBuffer]; EXPECT("Stretch: classic present",1,present_encode(cb,big,out,NULL)); [cb commit]; [cb waitUntilCompleted]; }
+                id<MTLCommandBuffer> cb=[g_q commandBuffer];id<MTLBlitCommandEncoder> bl=[cb blitCommandEncoder];
+                [bl copyFromTexture:out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(W,H,1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:W*4 destinationBytesPerImage:W*H*4];
+                [bl endEncoding];[cb commit];[cb waitUntilCompleted];
+                const uint8_t *o=rb.contents;
+            #define PX(x,y,c) o[4*((y)*W+(x))+(c)]
+                int dark=0;for(int y=0;y<H;y++)for(int x=0;x<W;x++)dark+=!PX(x,y,0)&&!PX(x,y,1)&&!PX(x,y,2);
+                EXPECT(m4?"  Metal 4: no black bars, 0 unlit pixels":"  classic: no black bars, 0 unlit pixels",0,dark);
+                int bad=0;const int cxs[2]={W/4,3*W/4},cys[2]={H/4,3*H/4};
+                for(int q=0;q<4;q++){int x=cxs[q&1],y=cys[q>>1];const uint8_t *want=q==2?(const uint8_t[4]){128,64,200,255}:colors[q];
+                    bad+=abs(PX(x,y,2)-want[0])>3||abs(PX(x,y,1)-want[1])>3||abs(PX(x,y,0)-want[2])>3;}
+                EXPECT(m4?"  Metal 4: each quadrant stretched over its quarter of the canvas (4 checked)":"  classic: each quadrant stretched over its quarter of the canvas (4 checked)",0,bad);
+            #undef PX
+            }
+            mtl_present_stretch(0);
+            vp=present_viewport(64,64,W,H);
+            EXPECT("Stretch off: the square picture is fitted again, width",H,(int)vp.width);EXPECT("  x",(W-H)/2,(int)vp.originX);
+        }
         // DM_FX_INPLACE and DM_FX_DIRECT: the scaler reads a private window texture in place and writes a canvas it can write, while the frame that draws that texture is
         // still running on the queue (committed just before, as a present follows its frame). The scaler must still see the whole frame: the encoder before it orders it after
         // the queue's earlier work only around work of its own (an encoder of barriers alone ordered nothing, and the scaler read the frame before, in every round)

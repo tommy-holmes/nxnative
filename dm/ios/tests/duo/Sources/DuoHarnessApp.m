@@ -54,6 +54,7 @@ static NSArray<NSArray<NSNumber *> *> *DuoHarnessTouchArray(DuoHarnessInput inpu
     // Synthetic touches should not start device motion or trigger hardware feedback.
     setenv("DM_MOTION", "0", 1);
     setenv("DM_TOUCH_HAPTICS", "0", 1);
+    setenv("DM_MENU_BUTTON", "dim", 1);   // the tests reach the gear directly; the default, Double-tap, hides it until a double-tap (testMenuButtonDoubleTap)
     return YES;
 }
 - (UISceneConfiguration *)application:(UIApplication *)application

@@ -210,6 +210,7 @@ static const CGFloat
     K_CLICK_X = 102, K_CLICK_R = 17;                // L3 / R3: centre from the outer edge (level with ZL / ZR), radius
 static const NSTimeInterval K_MENU_SHOWN = 3;       // seconds at full opacity before dimming / auto-hiding
 static const CGFloat K_MENU_IDLE_ALPHA = 0.25;      // idle opacity in Dimmed mode
+static const NSTimeInterval K_MENU_DOUBLE_TAP = 0.4;   // Double-tap mode: the most time between the two touches on the hidden gear
 typedef NS_ENUM(NSInteger, DmMenuMode) { DmMenuModeDim = 0, DmMenuModeFade = 1, DmMenuModeOff = 2, DmMenuModeTap = 3 };
 static const int k_btns[] = {B_ZL, B_L, B_ZR, B_R, B_MINUS, B_PLUS, B_LS, B_RS};   // keys locked at touch-down
 static NSString *const k_layout_key = @"DmPadLayout";   // NSUserDefaults: 2 = Tap, any other value = touch gamepad (keeps earlier 0/1 saves compatible)
@@ -258,6 +259,7 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     DmMenuMode _menuMode;                          // DM_MENU_BUTTON: tap (0% until a double-tap on it, the default), dim (25% idle), fade (0% until touch), off (hidden)
     BOOL _menuIsOpen, _menuDragging;               // keep the gear visible while it or its menu is in use
     NSTimeInterval _menuRevealedAt;                // timestamp of the touch event that revealed an auto-hidden gear: that touch does not open it
+    NSTimeInterval _menuTapAt;                     // Double-tap mode: timestamp of a first touch on the hidden gear (0 = none)
     CGPoint _menuPosition;                         // saved fractions [0, 1] of the safe travel area, independent of drag preview
     BOOL _menuMoved;
     UIImpactFeedbackGenerator *_touchFeedback;       // one short feedback per touch-control press edge
@@ -544,6 +546,13 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
                      animations:^{ self->_menu.alpha = target; } completion:nil];
 }
 - (BOOL)menuRevealedBy:(UIEvent *)e { return e && _menuRevealedAt > 0 && e.timestamp == _menuRevealedAt; }
+// Double-tap mode: a second touch on the hidden gear within K_MENU_DOUBLE_TAP of the first shows it, without opening it; both touches go on to the game or the control below.
+// From hitTest, which UIKit may call more than once for one touch (the same event timestamp)
+- (void)menuTapAt:(CGPoint)p event:(UIEvent *)e {
+    if (_menu.hidden || _menu.alpha > 0 || e.timestamp == _menuTapAt || dist(p, _menu.center) > self.menuHitRadius) return;
+    if (_menuTapAt > 0 && e.timestamp - _menuTapAt <= K_MENU_DOUBLE_TAP) { _menuTapAt = 0; _menuRevealedAt = e.timestamp; [self showMenu]; }
+    else _menuTapAt = e.timestamp;
+}
 - (void)menuOpen:(BOOL)open { _menuIsOpen = open; if (open) kbd_reset(); [self showMenu]; }
 - (void)setTouchFeedback:(BOOL)on {
     if (!on) { _touchFeedback = nil; return; }
@@ -800,6 +809,7 @@ int front_web_touch(void);
         if (_menu.alpha == 0) _menuRevealedAt = e.timestamp;
         [self showMenu];
     }
+    if (_menuMode == DmMenuModeTap && e && e.type == UIEventTypeTouches) [self menuTapAt:p event:e];   // every touch, also one a web view below takes
     return v == self && front_web_touch() && ![self controlAt:p] ? nil : v;
 }
 static BOOL isDirectScreenTouch(UITouch *t) {
@@ -819,7 +829,6 @@ static BOOL isDirectScreenTouch(UITouch *t) {
         }
     }
     for (UITouch *t in ts) {
-        if (_menuMode == DmMenuModeTap && !_menu.hidden && _menu.alpha == 0 && t.tapCount >= 2 && dist([t locationInView:self], _menu.center) <= self.menuHitRadius) [self showMenu];   // the second tap still goes on to the game or the control below
         if (_padOff) { game |= [self gameBegin:t]; continue; }
         CGPoint p = [t locationInView:self];
         if (_layout.separated && !CGRectContainsPoint(_layout.controls, p)) { game |= [self gameBegin:t]; continue; }

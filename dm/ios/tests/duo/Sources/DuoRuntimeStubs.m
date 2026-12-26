@@ -121,6 +121,9 @@ uint64_t dm_gfx_capture_next(void (*cb)(void *cgimage, void *ctx), void *ctx) { 
 void dm_gfx_capture_cancel(uint64_t id) { (void)id; }
 uint64_t mtl_present_count(void) { return 0; }
 void mtl_present_edr(float potential, float live) { (void)potential; (void)live; }
+static int g_present_stretch;
+void mtl_present_stretch(int on) { g_present_stretch = on; }
+int duo_harness_present_stretch(void) { return g_present_stretch; }
 __thread _Atomic int dm_host_work;
 void dm_gfx_suspend(int on) { (void)on; }
 void dm_fstep_settle(void) {}
@@ -202,5 +205,7 @@ int save_sync_flush(int timeout_ms) {
     pthread_mutex_unlock(&g_input_lock);
     return 1;
 }
-int front_web_touch(void) { return 0; }
+static int g_web_touch;
+int front_web_touch(void) { return g_web_touch; }
+void duo_harness_set_web_touch(int on) { g_web_touch = on; }
 void dm_session_events_end_boot_failed(void) {}

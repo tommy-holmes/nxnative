@@ -33,6 +33,8 @@ typedef struct {
 
 DuoHarnessInput duo_harness_input(void);
 int duo_harness_rumble(void);   // the in-game menu's rumble switch (dm_haptics_set_enabled)
+int duo_harness_present_stretch(void);   // what the front end last told the present about Picture Stretch (mtl_present_stretch)
+void duo_harness_set_web_touch(int on);   // an offline HTML page over the picture takes the touches no control takes (front_web_touch)
 void dm_set_opmode(int mode);
 int dm_opmode(void);
 DuoHarnessState duo_harness_state(void);

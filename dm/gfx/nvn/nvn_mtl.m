@@ -41485,12 +41485,15 @@ static id<MTLTexture> present_raw_src(id<MTLTexture> src) {
     if (!v) { RED_ONCE(69, "present: cannot create a non-sRGB view of the sRGB swapchain texture (format %lu); presenting the decoded values", (unsigned long)src.pixelFormat); return src; }
     return v;
 }
+// iOS Picture Stretch (DM_PICTURE_FIT=stretch): the front end sizes the game view to the whole screen and says so here (mtl_present_stretch) while that layout is on, not on a TV,
+// in a split or with Custom viewport, where the view keeps the picture's shape; the picture is then drawn over the whole canvas, its ratio not kept. Any thread
+static _Atomic int g_present_stretch;
+void mtl_present_stretch(int on) { atomic_store(&g_present_stretch, on != 0); }
 // The rectangle of the canvas (dw x dh) the picture (pw x ph) is drawn into: the picture's aspect ratio kept and centred, black bars in the rest (no stretching when the screen's ratio
 // differs from the game's, e.g. iPhone about 19.5:9 against the game's 16:9); when the ratios differ by under 1 % (the remainder from a game width that is a multiple of 8 in the
-// full-screen setup, e.g. 1952x900 against 2868x1320 differs by 0.17 %) the whole canvas, leaving no border of a few pixels
+// full-screen setup, e.g. 1952x900 against 2868x1320 differs by 0.17 %) the whole canvas, leaving no border of a few pixels; with Stretch on (above) the whole canvas
 static MTLViewport present_viewport(double pw, double ph, double dw, double dh) {
-    const char *fit = getenv("DM_PICTURE_FIT");   // iOS: `stretch` draws the whole picture over the whole canvas (front_ios.m sizes the game view to the screen), the ratio not kept
-    if (fit && !strcmp(fit, "stretch")) return (MTLViewport){0, 0, dw, dh, 0, 1};
+    if (atomic_load(&g_present_stretch)) return (MTLViewport){0, 0, dw, dh, 0, 1};
     double s = fmin(dw / pw, dh / ph), w = round(pw * s), h = round(ph * s);   // the size first: pw * s can land a hair over the canvas (1600 * 1710 / 1600 = 1710.0000000000002) and floor of half the negative rest put the picture at x = -1, its first column off the left edge
     MTLViewport vp = {floor((dw - w) / 2), floor((dh - h) / 2), w, h, 0, 1};
     if (fabs((dw / dh) / (pw / ph) - 1) < 0.01) vp = (MTLViewport){0, 0, dw, dh, 0, 1};
