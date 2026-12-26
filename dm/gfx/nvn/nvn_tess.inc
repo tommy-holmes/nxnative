@@ -157,24 +157,51 @@ static const char *k_tess_msl = "#include <metal_stdlib>\n"
 "}\n"
 "struct dm_targs { atomic_uint vcount; uint icount, vstart, binst; atomic_uint cells; uint cap, np, lmax, md, fix, ginv; };\n"
 "kernel void dm_tess_expand(device half* lev [[buffer(0)]], device uint* list [[buffer(1)]], device dm_targs& a [[buffer(2)]],\n"
-"    device atomic_uint* st [[buffer(3)]], uint p [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]], uint tn [[threads_per_threadgroup]])\n"
+"    device atomic_uint* st [[buffer(3)]], uint gid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]])\n"
 "{\n"
-"    threadgroup uint base, cnt;\n"
-"    if (t == 0) {\n"
+"    uint p = gid * 32u + lane;\n"
+"    bool active = p < a.np;\n"
+"    uint c = 0u, culled = 0u, hbin = 0u;\n"
+"    if (active) {\n"
 "        device half* L = lev + p * 6u; float lmax = float(a.lmax);\n"
-"        uint c = 0, b = 0;\n"
-"        if (dm_tcull(L, a.md)) atomic_fetch_add_explicit(&st[1], 1u, memory_order_relaxed);\n"
+"        if (dm_tcull(L, a.md)) { culled = 1u; }\n"
 "        else {\n"
 "            if (a.fix != 0u) for (uint i = 0u; i < 6u; i++) L[i] = half(float(a.fix));\n"
-"            c = dm_tcount(L, lmax, a.md); b = atomic_fetch_add_explicit(&a.cells, c, memory_order_relaxed);\n"
-"            if (b + c > a.cap) { atomic_fetch_add_explicit(&st[2], 1u, memory_order_relaxed); c = 0; }\n"
-"            else { atomic_fetch_add_explicit(&a.vcount, c * 6u, memory_order_relaxed); atomic_fetch_add_explicit(&st[3], c, memory_order_relaxed);\n"
-"                atomic_fetch_add_explicit(&st[4 + min(dm_tsize(L, lmax, a.md), 64u) / 2u], 1u, memory_order_relaxed); } }\n"
-"        atomic_fetch_add_explicit(&st[0], 1u, memory_order_relaxed);\n"
-"        base = b; cnt = c;\n"
+"            c = dm_tcount(L, lmax, a.md);\n"
+"            hbin = min(dm_tsize(L, lmax, a.md), 64u) / 2u;\n"
+"        }\n"
 "    }\n"
-"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    for (uint x = t; x < cnt; x += tn) list[base + x] = (p << 12) | x;\n"
+"    uint loc_off = simd_prefix_exclusive_sum(c);\n"
+"    uint tg_c = simd_sum(c);\n"
+"    uint tg_base = 0u;\n"
+"    if (lane == 0u && tg_c > 0u) tg_base = atomic_fetch_add_explicit(&a.cells, tg_c, memory_order_relaxed);\n"
+"    tg_base = simd_broadcast_first(tg_base);\n"
+"    uint my_base = tg_base + loc_off;\n"
+"    uint dropped = 0u;\n"
+"    bool drew = active && !culled;\n"
+"    if (drew && my_base + c > a.cap) { dropped = 1u; c = 0u; drew = false; }\n"
+"    uint acc_c = simd_sum(c);\n"
+"    uint n_act = simd_sum(active ? 1u : 0u), n_cul = simd_sum(culled), n_drp = simd_sum(dropped);\n"
+"    if (lane == 0u) {\n"
+"        if (n_act) atomic_fetch_add_explicit(&st[0], n_act, memory_order_relaxed);\n"
+"        if (n_cul) atomic_fetch_add_explicit(&st[1], n_cul, memory_order_relaxed);\n"
+"        if (n_drp) atomic_fetch_add_explicit(&st[2], n_drp, memory_order_relaxed);\n"
+"        if (acc_c) { atomic_fetch_add_explicit(&a.vcount, acc_c * 6u, memory_order_relaxed); atomic_fetch_add_explicit(&st[3], acc_c, memory_order_relaxed); }\n"
+"    }\n"
+"    if (drew) atomic_fetch_add_explicit(&st[4u + hbin], 1u, memory_order_relaxed);\n"
+"    uint max_c = simd_max(c);\n"
+"    if (max_c <= 4u) {\n"
+"        for (uint x = 0u; x < c; x++) list[my_base + x] = (p << 12) | x;\n"
+"    } else {\n"
+"        uint mask = uint(simd_vote::vote_t(simd_ballot(c > 0u)));\n"
+"        while (mask) {\n"
+"            uint j = ctz(mask); mask &= mask - 1u;\n"
+"            uint pj = simd_broadcast(p, ushort(j));\n"
+"            uint bj = simd_broadcast(my_base, ushort(j));\n"
+"            uint cj = simd_broadcast(c, ushort(j));\n"
+"            for (uint x = lane; x < cj; x += 32u) list[bj + x] = (pj << 12) | x;\n"
+"        }\n"
+"    }\n"
 "}\n"
 "// A geometry shader after the domain (nvn_geometry.inc geo_prep_gpu): its primitive count (the info block's GeometryCounts.x), the compaction's group count\n"
 "// (the pack job's groups, word 6) and both dispatches' threadgroup counts, from the list's vertex count: 3 vertices a triangle\n"
@@ -192,9 +219,10 @@ static const char *k_tess_msl = "#include <metal_stdlib>\n"
 "kernel void dm_tess_idx(device const uchar* ibuf [[buffer(0)]], device uint* cpi_out [[buffer(1)]],\n"
 "    device uint* gc_info [[buffer(2)]], device uint* draw_args [[buffer(3)]],\n"
 "    constant dm_tidx_params& p [[buffer(4)]], device atomic_uint* st [[buffer(5)]],\n"
-"    uint t [[thread_index_in_threadgroup]], uint tn [[threads_per_threadgroup]])\n"
+"    uint t [[thread_index_in_threadgroup]], uint tn [[threads_per_threadgroup]],\n"
+"    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], uint sgn [[simdgroups_per_threadgroup]])\n"
 "{\n"
-"    threadgroup uint tmin[256], tmax[256];\n"
+"    threadgroup uint tmin[32], tmax[32];\n"
 "    uint lo = 0xffffffffu, hi = 0u;\n"
 "    for (uint c = t; c < p.ncp; c += tn) {\n"
 "        uint v = p.itype == 0u ? uint(ibuf[c])\n"
@@ -202,12 +230,15 @@ static const char *k_tess_msl = "#include <metal_stdlib>\n"
 "               : reinterpret_cast<device const uint*>(ibuf)[c];\n"
 "        lo = min(lo, v); hi = max(hi, v);\n"
 "    }\n"
-"    tmin[t] = lo; tmax[t] = hi;\n"
+"    lo = simd_min(lo); hi = simd_max(hi);\n"
+"    if (lane == 0u) { tmin[sg] = lo; tmax[sg] = hi; }\n"
 "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    for (uint s = tn >> 1; s > 0u; s >>= 1) {\n"
-"        if (t < s) { tmin[t] = min(tmin[t], tmin[t + s]); tmax[t] = max(tmax[t], tmax[t + s]); }\n"
-"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    if (sg == 0u) {\n"
+"        uint slo = simd_min(lane < sgn ? tmin[lane] : 0xffffffffu);\n"
+"        uint shi = simd_max(lane < sgn ? tmax[lane] : 0u);\n"
+"        if (lane == 0u) { tmin[0] = slo; tmax[0] = shi; }\n"
 "    }\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    lo = tmin[0]; hi = tmax[0];\n"
 "    uint span = hi >= lo ? (hi - lo + 1u) : 0u;\n"
 "    long blo = long(lo) + long(p.base_vertex), bhi = long(hi) + long(p.base_vertex);\n"
@@ -423,7 +454,7 @@ static int tess_hoist_draw(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0
     if (!tess_hoist_on() || tess_stages() < 3 || S.tf_on || !g_exec_next || g_ret_n > 8) return 0;
     uint64_t check_used = 0;
     if (!tess_prep_hoist(pr0, dw0, di0, g_exec_cur, &g_tess_run[0], &check_used, 0)) return 0;
-    lc_land(); rp_flush(); rp_end(); ubd_land();
+    sub_flush_passes();
     geo_big_reset();
     uint64_t big_used = 0;
     if (!tess_prep_hoist(pr0, dw0, di0, g_exec_cur, &g_tess_run[0], &big_used, 1)) return 0;
@@ -446,7 +477,7 @@ static int tess_hoist_draw(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0
     g_tess_nrun = n;
     if (n > 1) { g_tess_hoisted += (uint64_t)(n - 1); g_tess_hoist_runs++; }
     // 1. All control-point vertex captures in one 1x1 render encoder
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    enc_close_blit();
     MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
     id<MTL4RenderCommandEncoder> re = enc_r_begin(rd);
     S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; g_ed_dirty = ed; state_restore_caches(); prog_resolve();
@@ -487,10 +518,10 @@ static int tess_hoist_draw(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0
     for (int i = 0; i < n; i++) {
         const tess_job *j = &g_tess_run[i];
         enc_c_args(ce, j->g_out + j->lev_off, 0); enc_c_args(ce, j->g_out + j->list_off, 1); enc_c_args(ce, j->g_ka, 2); enc_c_args(ce, g_tess_stats.gpuAddress, 3);
-        enc_c_dispatch(ce, MTLSizeMake(j->np, 1, 1), MTLSizeMake(64, 1, 1));
+        enc_c_dispatch(ce, MTLSizeMake((j->np + 31u) / 32u, 1, 1), MTLSizeMake(32, 1, 1));
     }
     args_dirty_all();
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    enc_close_blit();
     g_wr_epoch++; g_mdx_epoch++;
     // 3. Restore state and rasterize draw 0; draws 1..n-1 rasterize inline in the same pass as mtl_exec reaches them
     S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; g_ed_dirty = ed; state_restore_caches(); prog_resolve();
@@ -566,7 +597,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
         if (!lcap) { tess_refuse(pr, dw, di, "geometry shader after the domain: scratch"); return; }
     }
     uint32_t binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
-    lc_land(); rp_flush(); rp_end(); ubd_land();
+    sub_flush_passes();
     ua_prepare_prog(pr, 0x1f);
     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_prog(pr, dw, di)) rt_mirror_drain();
     // GPU-side indexed control-point setup: when reading the index buffer on the CPU would force a synchronous GPU drain (mdi_wait),
@@ -668,7 +699,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     id<MTLRenderPipelineState> cap = geo_capture_pso(vs); if (!cap) { tess_refuse(pr, dw, di, "vertex capture pipeline"); return; }
     p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = (int32_t)ni, .base_instance = (int32_t)binst};
     vbuf_prepare(&vs->rf, gpu_idx ? NULL : &range, gpu_idx ? di : NULL);
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    enc_close_blit();
     g_draw_binst = binst;
     MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
     id<MTL4RenderCommandEncoder> re = enc_r_begin(rd); enc_r_pso(re, cap); bind_vbufs(re, &vs->rf, gpu_idx ? NULL : &range, gpu_idx ? di : NULL);
@@ -694,14 +725,14 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
     enc_c_pso(ce, g_tess_kpso);
     enc_c_args(ce, g_out + lev_off, 0); enc_c_args(ce, g_out + list_off, 1); enc_c_args(ce, g_ka, 2); enc_c_args(ce, g_tess_stats.gpuAddress, 3);
-    enc_c_dispatch(ce, MTLSizeMake(np, 1, 1), MTLSizeMake(64, 1, 1));
+    enc_c_dispatch(ce, MTLSizeMake((np + 31u) / 32u, 1, 1), MTLSizeMake(32, 1, 1));
     if (ggs) {   // the geometry job's counts and threadgroup counts from the list's vertex count
         [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
         enc_c_pso(ce, g_tess_gpso); enc_c_args(ce, g_ka, 0); enc_c_args(ce, gj.info, 1); enc_c_args(ce, gj.job, 2); enc_c_args(ce, gj.gs_dispatch, 3);
         enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
     }
     args_dirty_all();
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }   // the draw's render pass follows; its full barrier orders it after the kernels
+    enc_close_blit();   // the draw's render pass follows; its full barrier orders it after the kernels
     swrite_note(pr); g_wr_epoch++; g_mdx_epoch++;
     if (tess_stages() < 3) { g_tess_draws++; return; }
     if (ggs) {   // 4. a geometry shader after the domain: the domain's capture of every listed vertex, the geometry kernel and compaction, the geometry path's draw

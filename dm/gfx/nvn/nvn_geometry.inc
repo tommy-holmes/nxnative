@@ -139,7 +139,7 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
     memcpy((uint8_t *)output.contents + offset, &gc, sizeof gc);
     p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = 1, .base_instance = (int32_t)(info[3] & UINT32_MAX)};
     vbuf_prepare(&vs->rf, &range, NULL);   // the vertices the capture reads: streams it reads past get zeros there (vbuf_need)
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    enc_close_blit();
     MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
     id<MTL4RenderCommandEncoder> en = enc_r_begin(rd); enc_r_pso(en, ps);
     { int bad = bind_vbufs(en, &vs->rf, &range, NULL); if (bad >= 0) { RED_ONCE(158, "vertex stream %d's buffer %#llx is in no memory pool; draw skipped", bad, (unsigned long long)S.vbuf[bad].address); enc_r_end(en); return; } }
@@ -694,8 +694,8 @@ static id<MTLFunction> mtk_nop_fragment(void) {
 // firmware-detected GPU lockups across M3 Pro, M4 Pro, M5 Max and M6 on macOS 26.6 and 27.2.x (Ocarina of Time #3274 / #3275). Whole Metal 4 mesh
 // pipelines (both compiled directly and reloaded from the archive via arch_lookup) keep full mesh state and run without hangs. Its depth / stencil
 // formats are not named (Metal 4 pipelines serve any). nil when a function has no Metal 4 descriptor (fn4_of: the diagnostic fragment overrides)
-static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *d, NvShader *ts, NvShader *ms, id<MTLFunction> ff, uint64_t off) {
-    MTL4FunctionDescriptor *mf = fn4_of_b(ms->fn, off & FN_OFF_MASK), *of = ts ? fn4_of_b(ts->fn, off & FN_OFF_MASK) : fn4_of(ms->mesh_obj), *f4 = fn4_of_b(ff, off);
+static MTL4MeshRenderPipelineDescriptor *mtk_desc4_sb(MTLRenderPipelineDescriptor *d, NvShader *ts, NvShader *ms, id<MTLFunction> ff, uint64_t off, uint32_t sb_t, uint32_t sb_m, uint32_t sb_f) {
+    MTL4FunctionDescriptor *mf = fn4_of_b_sb(ms->fn, off & FN_OFF_MASK, sb_m), *of = ts ? fn4_of_b_sb(ts->fn, off & FN_OFF_MASK, sb_t) : fn4_of(ms->mesh_obj), *f4 = fn4_of_b_sb(ff, off, sb_f);
     if (!mf || !of || !f4) return nil;
     MTL4MeshRenderPipelineDescriptor *m = [MTL4MeshRenderPipelineDescriptor new];
     m.meshFunctionDescriptor = mf; m.fragmentFunctionDescriptor = f4; m.maxTotalThreadsPerMeshThreadgroup = ms->mesh_threads;
@@ -703,6 +703,10 @@ static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *
     m.rasterSampleCount = d.rasterSampleCount; m.alphaToCoverageState = d.alphaToCoverageEnabled ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
     for (int i = 0; i < 8; i++) pso_col4(m.colorAttachments[i], d.colorAttachments[i]);
     return m;
+}
+static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *d, NvShader *ts, NvShader *ms, id<MTLFunction> ff, uint64_t off) {
+    uint32_t sb = (off & FN_OFF_SB) ? 0xFFFFFFFFu : 0u;
+    return mtk_desc4_sb(d, ts, ms, ff, off, sb, sb, sb);
 }
 // A native mesh pipeline for key k (mesh shader ms, optional task shader ts, optional pixel shader fs), on any thread, kept in the pipeline archive as compute pipelines are
 // (cps_new). With the Metal 4 compiler it is looked up in the archive files (the app's bundle among them): a hit costs a lookup, where a build took 1.9-5 s on an iPad Pro (M5)
@@ -722,7 +726,8 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
     id<MTLFunction> ff = d.fragmentFunction ?: mtk_nop_fragment();
     pso4_init();
     uint64_t off = pso_off(k, fs, 0);
-    MTL4MeshRenderPipelineDescriptor *m4 = g_comp4 ? mtk_desc4(d, ts, ms, ff, off) : nil;
+    uint32_t sb_t = sb_mask_for(ts, k->sb_checked), sb_m = sb_mask_for(ms, k->sb_checked), sb_f = sb_mask_for(fs, k->sb_checked);
+    MTL4MeshRenderPipelineDescriptor *m4 = g_comp4 ? mtk_desc4_sb(d, ts, ms, ff, off, sb_t, sb_m, sb_f) : nil;
     if (m4) {
         id<MTLRenderPipelineState> ps = nil; int from_run = 0; MTL4PipelineDescriptor *fb_used = nil;
         ps = arch_lookup_sparse_ex(m4, 0, &from_run, NULL, &fb_used);   // a period of mesh pipelines alone is a p file (no vertex layout)
@@ -739,15 +744,15 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
             return ps;
         }
     }
-    MTL4FunctionDescriptor *tfd = (off & FN_OFF_SPARSE) && ts ? fn4_of_b(ts->fn, off & FN_OFF_MASK) : nil;
-    MTL4FunctionDescriptor *mfd = (off & FN_OFF_SPARSE) ? fn4_of_b(ms->fn, off & FN_OFF_MASK) : nil;
-    MTL4FunctionDescriptor *ffd = (off & FN_OFF_SPARSE) ? fn4_of_b(ff, off) : nil;
+    MTL4FunctionDescriptor *tfd = (off & FN_OFF_SPARSE) && ts ? fn4_of_b_sb(ts->fn, off & FN_OFF_MASK, sb_t) : nil;
+    MTL4FunctionDescriptor *mfd = (off & FN_OFF_SPARSE) ? fn4_of_b_sb(ms->fn, off & FN_OFF_MASK, sb_m) : nil;
+    MTL4FunctionDescriptor *ffd = (off & FN_OFF_SPARSE) ? fn4_of_b_sb(ff, off, sb_f) : nil;
     int has_sp = fd_sparse_off_true(tfd) || fd_sparse_off_true(mfd) || fd_sparse_off_true(ffd);
     MTL4MeshRenderPipelineDescriptor *m4_fb = m4 ? (MTL4MeshRenderPipelineDescriptor *)mtl4_desc_sparse_off_false(m4) : nil;
     id<MTLRenderPipelineState> (^build_dev_mesh)(uint64_t, NSError **) = ^id<MTLRenderPipelineState>(uint64_t o, NSError **err) {
         MTLMeshRenderPipelineDescriptor *m = [MTLMeshRenderPipelineDescriptor new];
-        m.meshFunction = fn_dev_b(ms->fn, o & FN_OFF_MASK); m.fragmentFunction = fn_dev_b(ff, o); m.maxTotalThreadsPerMeshThreadgroup = ms->mesh_threads;
-        m.objectFunction = ts ? fn_dev_b(ts->fn, o & FN_OFF_MASK) : fn_dev(ms->mesh_obj); m.payloadMemoryLength = mtk_payload_len(ts); m.maxTotalThreadsPerObjectThreadgroup = ts ? ts->mesh_threads : 1;
+        m.meshFunction = fn_dev_b_sb(ms->fn, o & FN_OFF_MASK, sb_m); m.fragmentFunction = fn_dev_b_sb(ff, o, sb_f); m.maxTotalThreadsPerMeshThreadgroup = ms->mesh_threads;
+        m.objectFunction = ts ? fn_dev_b_sb(ts->fn, o & FN_OFF_MASK, sb_t) : fn_dev(ms->mesh_obj); m.payloadMemoryLength = mtk_payload_len(ts); m.maxTotalThreadsPerObjectThreadgroup = ts ? ts->mesh_threads : 1;
         m.rasterSampleCount = d.rasterSampleCount; m.alphaToCoverageEnabled = d.alphaToCoverageEnabled;
         for (int i = 0; i < 8; i++) m.colorAttachments[i] = d.colorAttachments[i];
         m.depthAttachmentPixelFormat = d.depthAttachmentPixelFormat; m.stencilAttachmentPixelFormat = d.stencilAttachmentPixelFormat;
@@ -910,7 +915,7 @@ static void mesh_tasks_draw(const p_draw *dw) {
     ua_prepare_prog(pr, 1u << 3 | 1u << 4);
     image_prepare(pr, 1u << 3 | 1u << 4);
     if (g_nubd && (g_enc || ubd_lazy()) && ((ts && ubd_conflict_sh(ts, 3)) || ubd_conflict_sh(ms, 4))) { g_ubd_conflicts++; rp_end(); ubd_land(); }   // as draw_ does for its stages
-    if (g_enc && g_pass_vbar) rp_end();   // an in-pass vertex barrier does not order task/mesh stages
+    if (g_enc && g_rp.vbar) rp_end();   // an in-pass vertex barrier does not order task/mesh stages
     rt_sub_check(pr);   // check task/mesh/fragment stages before draw_() swaps in the pixel-only stand-in
     NvProg *raster = pr->geo_lean_raster;   // the pixel stage alone
     if (!raster || raster->sh[1] != pr->sh[1] || raster->sh[0]) { raster = [NvProg new]; raster->sh[1] = pr->sh[1]; pr->geo_lean_raster = raster; }
@@ -945,9 +950,9 @@ static void mesh_tasks_draw(const p_draw *dw) {
         uint64_t mkey = is3d ? dw->ind + 1 : dw->ind;
         uint64_t site = is3d && g_exec_cur ? mdx_site(g_exec_cur, g_ret, g_ret_n) : 0;
         uint32_t mwords = is3d ? 3u : 0u;
-        if (!mdx_find_ex(dw->ind, mkey, mwords, &ind) || (is3d && !mdx_find_c0(dw->ind, site, &c0_buf, &c0_gpu, &c0_cpu))) {
+        if (!mdx_find_ex(dw->ind, mkey, mwords, 0, &ind) || (is3d && !mdx_find_c0(dw->ind, site, &c0_buf, &c0_gpu, &c0_cpu))) {
             uint64_t r = mdx_run(dw, NULL);
-            if (!mdx_find_ex(dw->ind, mkey, mwords, &ind) && r) ind = r;
+            if (!mdx_find_ex(dw->ind, mkey, mwords, 0, &ind) && r) ind = r;
             if (is3d && !mdx_find_c0(dw->ind, site, &c0_buf, &c0_gpu, &c0_cpu)) c0_cpu = NULL;
         }
         if (!ind || (!is3d && !mtl_gpu_addr(dw->ind, 8, &mb, &mo, &ind_rec))) { RED_ONCE(154, "DrawMeshTasksIndirect record at %#llx is in no memory pool: draw skipped", (unsigned long long)dw->ind); return; }
@@ -979,8 +984,8 @@ static int geo_mesh_draw(__unsafe_unretained NvProg *pr, const p_draw *dw, const
     // stage-2 bindings or an indexed draw's index buffer. Land conflicting inline updates before encoding, as native task/mesh
     // draws do for their stages; shadowable uniform reads keep their deferral.
     __unsafe_unretained NvShader *lean = pr->sh[2]->geo_lean_v[3];
-    if (g_nubd && (g_enc || ubd_lazy()) && (ubd_conflict_sh(lean, 2) || (di && di->ibuf && ubd_hits(di->ibuf, di->ibuf + ((uint64_t)di->count << di->itype))))) { g_ubd_conflicts++; rp_end(); ubd_land(); }
-    if (g_enc && g_pass_vbar) rp_end();   // an in-pass vertex barrier does not order mesh stages
+    if (g_nubd && (g_enc || ubd_lazy()) && (ubd_conflict_sh(lean, 2) || (di && di->ibuf && di->count > 0 && ubd_overlaps_phys(di->ibuf, di->ibuf + ((uint64_t)di->count << ((unsigned)di->itype <= 2 ? (unsigned)di->itype : 2u)))))) { g_ubd_conflicts++; rp_end(); ubd_land(); }
+    if (g_enc && g_rp.vbar) rp_end();   // an in-pass vertex barrier does not order mesh stages
     rt_sub_check(pr);   // check the real program including geometry stage before draw() swaps in raster
     uint32_t bi = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     NvProg *raster = pr->geo_lean_raster;
@@ -1246,13 +1251,13 @@ static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_jo
     if (may_wait) vbuf_prepare(NULL, NULL, NULL);   // the run's captures bind later (geo_capture_one), so their streams are not bounded by their draws' ranges
     return 1;
 }
-// The index compaction's pipelines: count, parallel scan, write, fused small draw, legacy scan (geo_pack.metal); NULL when they cannot be built (logged)
+// The index compaction's pipelines: count, parallel scan, write, fused small draw (geo_pack.metal); NULL when they cannot be built (logged)
 static id<MTLComputePipelineState> __strong *geo_pack_psos(void) {
-    static id<MTLComputePipelineState> pack[5];
-    if (!pack[4]) { NSError *e = nil; id<MTLLibrary> lib = host_lib("geo_pack", &e);
-        const char *fn[5] = {"geo_pack_count", "geo_pack_scan", "geo_pack_write", "geo_pack_small", "geo_pack_scan_legacy"};
-        for (int i = 0; i < 5 && lib; i++) if (!(pack[i] = dev_cps([lib newFunctionWithName:@(fn[i])], &e))) break;
-        if (!pack[4]) { for (int i = 0; i < 5; i++) pack[i] = nil; MLOG("[RED] geometry index compaction: %s", e.localizedDescription.UTF8String); return NULL; } }
+    static id<MTLComputePipelineState> pack[4];
+    if (!pack[3]) { NSError *e = nil; id<MTLLibrary> lib = host_lib("geo_pack", &e);
+        const char *fn[4] = {"geo_pack_count", "geo_pack_scan", "geo_pack_write", "geo_pack_small"};
+        for (int i = 0; i < 4 && lib; i++) if (!(pack[i] = dev_cps([lib newFunctionWithName:@(fn[i])], &e))) break;
+        if (!pack[3]) { for (int i = 0; i < 4; i++) pack[i] = nil; MLOG("[RED] geometry index compaction: %s", e.localizedDescription.UTF8String); return NULL; } }
     return pack;
 }
 // A geometry stage fed by the GPU: a tessellated draw's triangles (nvn_tess.inc), as many as its expansion kernel listed. The CPU knows only an upper bound,
@@ -1381,7 +1386,7 @@ static void geo_gs_one(id<MTL4ComputeCommandEncoder> ce, const geo_job *j) {
 static void geo_raster(const geo_job *j, int last_in_run) {
     g_geo_bind[1] = j->output;
     if (S.tf_on) tf_geometry(j->reader, j->packed, j->args, j->gs->geo_output == 1 ? 1 : j->gs->geo_output == 6 ? 2 : 3, j->first_instance);
-    if (S.rast_discard || !j->emits) { if (last_in_run && g_enc_geo_nocolor) rp_end(); return; }
+    if (S.rast_discard || !j->emits) { if (last_in_run && g_rp.geo_nocolor) rp_end(); return; }
     NvProg *pr = j->pr, *raster = pr->geo_raster;
     if (!raster || raster->sh[0] != j->reader || raster->sh[1] != pr->sh[1]) {
         raster = [NvProg new]; raster->sh[0] = j->reader; raster->sh[1] = pr->sh[1]; pr->geo_raster = raster;
@@ -1395,7 +1400,7 @@ static void geo_raster(const geo_job *j, int last_in_run) {
     draw(&synthetic, NULL);
     g_geo_omit_colors = 0; g_geo_program = nil; g_geo_vrange = NULL; g_geo_count = 0; args_dirty_all();
     // Ordinary draws may enable color writes, so they must open their own pass.
-    if (last_in_run && g_enc_geo_nocolor) rp_end();
+    if (last_in_run && g_rp.geo_nocolor) rp_end();
     static int once; if (!once++) MLOG("geometry compute: vertex %s, geometry %s, %llu input primitives, %d instances", j->vs->key, j->gs->key, (unsigned long long)j->np, j->dw.instances);
 }
 // Query reports/resets remain at their original places in raster replay. Each
@@ -1668,7 +1673,7 @@ static int geo_draw_gpu(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, ui
         if (g_nlc) lc_resolve_stage(gs, 2);
     }
     vbuf_prepare(NULL, NULL, NULL);
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    enc_close_blit();
 
     id<MTL4ComputeCommandEncoder> ce0 = enc_c_begin();
     if (!di0) {
@@ -1707,8 +1712,8 @@ static int geo_draw_gpu(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, ui
 }
 static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint32_t primitive_base) {
     gcp_count(pr, g_geo_split_depth ? GCP_SPLIT : g_geo_why);
-    if (lc_sel_on()) { rp_end(); ubd_land(); lc_push(); }
-    else { lc_land(); rp_flush(); rp_end(); ubd_land(); }
+    if (g_tf_enc) tf_pass_end();
+    rp_end(); ubd_land(); lc_push();
     geo_big_reset();   // enc_r_begin ends transform feedback and opens behind MTLStageAll -> MTLStageAll: earlier geometry draws are done
     // This is already an encoder boundary. Start earlier GPU work before the
     // CPU prepares the next run; retain sub_cut's deferral/fence safety gates.
@@ -1721,7 +1726,7 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
         if (g_nlc) lc_resolve_stage(j0->gs, 2);
     }
     id<MTLComputePipelineState> __strong *pack = geo_pack_psos(); if (!pack) return;
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    enc_close_blit();
     MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
     id<MTL4RenderCommandEncoder> re = enc_r_begin(rd);
     geo_capture_one(re, j0);
