@@ -2,7 +2,7 @@
 // alongside front_mac.m's GameController players.
 // front_mac.m defines the slot side (gippad_attach / gippad_detach / gippad_read): a pad is a player from its connection, as a GameController controller is; an Xbox One pad's
 // Xbox button is Home (XUSB Guide, rumble and player lights are not read yet).
-// Matched: a USB device of GIP's class (0xFF / 0x47 / 0xD0) or vendor-specific class (0xFF / 0xFF / 0xFF with an 0xFF / 0x47 / 0xD0 GIP or 0xFF / 0x5D / 0x01 XUSB interface) that no driver has GIPPAD_WAIT seconds
+// Matched: a composite USB device (class 0) with a free 0xFF / 0x5D / 0x01 XUSB interface, a USB device of GIP's class (0xFF / 0x47 / 0xD0) or vendor-specific class (0xFF / 0xFF / 0xFF with an 0xFF / 0x47 / 0xD0 GIP or 0xFF / 0x5D / 0x01 XUSB interface) that no driver has GIPPAD_WAIT seconds
 // after it appeared (gip_claimed), so a pad macOS's Xbox driver takes (Microsoft's) stays with GameController and is never read twice. The device is configured without matching
 // drivers to its interfaces (only when not configured yet and its configuration descriptor holds a controller interface), its controller interface opened, init packets sent for
 // GIP (pad_gip_init), and its interrupt IN pipe read into a reusable DMA buffer; a GIP pad announcing itself again (a reset) clears its state and gets the init packets again.
@@ -15,18 +15,21 @@
 #include "pad_xusb.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 typedef struct gip_pad {
     pad_gip st; pad_xusb xst; int xusb;      // xusb: 1 = wired Xbox 360 (XUSB), 0 = Xbox One (GIP); st carries the decoded Switch state for front_mac.m
     char name[64]; int vid, pid; uint64_t entry; struct gip_pad *next;
     void *dev, *intf, *in, *out, *in_buf;   // IOUSBHostDevice, IOUSBHostInterface, its IOUSBHostPipe(s) and the reusable DMA read buffer, retained (CFBridgingRetain)
+    int sink;                               // front_mac.m: the player (+1) whose rumble goes to this pad (Xbox 360 only), 0 for none
+    uint8_t rum[2], rum_want[2]; int rum_busy;   // Xbox 360 motors: sent last, wanted now, and whether a packet is on its way (one at a time, so a game's 60 Hz changes cannot queue up)
     int gone, pending;                      // gone: being removed, so a read that completes is not queued again; pending: requests not completed yet (freed at 0 once gone)
 } gip_pad;
 static gip_pad *g_gippads;
 static IONotificationPortRef g_gip_port;
-static io_iterator_t g_gip_iter, g_ff_iter;
+static io_iterator_t g_gip_iter, g_ff_iter, g_comp_iter;
 static int g_gip_log, g_xusb_log;
-enum { GIP_MODE_GIP = 1, GIP_MODE_XUSB = 2, GIP_MODE_FF = 4 };
+enum { GIP_MODE_GIP = 1, GIP_MODE_XUSB = 2, GIP_MODE_FF = 4, GIP_MODE_COMP = 8 };   // COMP: a composite device (class 0) whose controller interface is one of several (GameSir's 2.4G pads: ff/5d/01 beside a keyboard HID interface)
 #define GIPPAD_WAIT 1.5
 static void gippad_attach(gip_pad *d);
 static void gippad_detach(gip_pad *d);   // d is already off g_gippads
@@ -42,6 +45,33 @@ static void gip_send(gip_pad *d, const uint8_t *p, size_t n) {
             if (st != kIOReturnSuccess && st != kIOReturnAborted && !d->gone) LOG("[RED] Xbox One pad '%s': a packet was not sent (IOReturn 0x%x)", d->name, st);
             gip_done(d); }]) d->pending++;
     else LOG("[RED] Xbox One pad '%s': cannot send a packet (%s)", d->name, err.localizedDescription.UTF8String);
+}
+// Rumble (Xbox 360 only): the wanted motors go out as one packet at a time, the latest wanted value when the previous one is done. Main queue.
+static void xusb_rumble_flush(gip_pad *d) {
+    if (!d->xusb || d->rum_busy || d->gone || !d->out || (d->rum[0] == d->rum_want[0] && d->rum[1] == d->rum_want[1])) return;
+    d->rum[0] = d->rum_want[0]; d->rum[1] = d->rum_want[1];
+    uint8_t p[XUSB_RUMBLE_LEN]; pad_xusb_rumble_packet(p, d->rum[0], d->rum[1]);
+    IOUSBHostPipe *out = (__bridge IOUSBHostPipe *)d->out; NSError *err = nil;
+    NSMutableData *buf = [NSMutableData dataWithBytes:p length:sizeof p];
+    d->rum_busy = 1;
+    if ([out enqueueIORequestWithData:buf completionTimeout:0 error:&err completionHandler:^(IOReturn st, NSUInteger done) { (void)buf; (void)done;
+            d->rum_busy = 0;
+            if (st != kIOReturnSuccess && st != kIOReturnAborted && !d->gone) LOG("[RED] Xbox 360 pad '%s': a rumble packet was not sent (IOReturn 0x%x)", d->name, st);
+            xusb_rumble_flush(d);
+            gip_done(d); }]) d->pending++;
+    else { d->rum_busy = 0; LOG("[RED] Xbox 360 pad '%s': cannot send a rumble packet (%s)", d->name, err.localizedDescription.UTF8String); }
+}
+static void xusb_rumble_set(gip_pad *d, uint8_t big, uint8_t small) { d->rum_want[0] = big; d->rum_want[1] = small; xusb_rumble_flush(d); }
+// At exit the motors are stopped here: the pad keeps running them until its next packet, and the main queue may never run again. The packet is queued, then given a moment to leave.
+static void xusb_rumble_exit(void) {
+    int sent = 0;
+    for (gip_pad *d = g_gippads; d; d = d->next) {
+        if (!d->xusb || d->gone || !d->out || (!d->rum[0] && !d->rum[1] && !d->rum_want[0] && !d->rum_want[1])) continue;
+        uint8_t p[XUSB_RUMBLE_LEN]; pad_xusb_rumble_packet(p, 0, 0);
+        NSMutableData *buf = [NSMutableData dataWithBytes:p length:sizeof p]; NSError *err = nil;
+        if ([(__bridge IOUSBHostPipe *)d->out enqueueIORequestWithData:buf completionTimeout:0 error:&err completionHandler:^(IOReturn st, NSUInteger done) { (void)st; (void)done; (void)buf; }]) sent = 1;
+    }
+    if (sent) usleep(60 * 1000);
 }
 static void gip_send_init(gip_pad *d) {
     size_t at = 0, n; uint8_t p[GIP_PACKET_MAX];
@@ -114,6 +144,19 @@ static unsigned gip_if_proto(unsigned modes, int cls, int sub, int pro) {
     if ((modes & GIP_MODE_XUSB) && pad_xusb_interface_ok(cls, sub, pro)) return GIP_MODE_XUSB;
     return 0;
 }
+// A composite device (class 0, as a GameSir pad in XInput mode) has macOS's generic composite driver and often a HID driver on a second interface (a keyboard for its media keys),
+// so gip_claimed() would see a driver on every such device. Only the controller interface counts: free when it is there and nothing but user clients is on it.
+static int gip_comp_pad_free(io_service_t s, unsigned modes) {
+    io_iterator_t it; if (IORegistryEntryGetChildIterator(s, kIOServicePlane, &it) != KERN_SUCCESS) return 0;
+    int free_if = 0; io_object_t c;
+    while (!free_if && (c = IOIteratorNext(it))) {
+        if (IOObjectConformsTo(c, "IOUSBHostInterface")
+            && gip_if_proto(modes & ~(unsigned)GIP_MODE_COMP, gip_int_prop(c, CFSTR("bInterfaceClass")), gip_int_prop(c, CFSTR("bInterfaceSubClass")), gip_int_prop(c, CFSTR("bInterfaceProtocol")))
+            && !gip_has_driver(c, 1)) free_if = 1;
+        IOObjectRelease(c);
+    }
+    IOObjectRelease(it); return free_if;
+}
 static unsigned gip_config_proto(const IOUSBConfigurationDescriptor *cd, unsigned modes) {
     const IOUSBInterfaceDescriptor *id = NULL;
     while ((id = IOUSBGetNextInterfaceDescriptor(cd, (const IOUSBDescriptorHeader *)id))) {
@@ -176,7 +219,7 @@ static NSUInteger gip_open_interface(IOUSBHostDevice *dev, gip_pad *d, unsigned 
 static void gip_open(uint64_t entry, unsigned modes, int tries, int configured) {
     for (gip_pad *o = g_gippads; o; o = o->next) if (o->entry == entry) return;
     io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(entry)); if (!s) return;   // unplugged meanwhile
-    if (gip_claimed(s)) { IOObjectRelease(s); return; }   // GameController reads it (macOS's Xbox driver)
+    if ((modes & GIP_MODE_COMP) ? !gip_comp_pad_free(s, modes) : gip_claimed(s)) { IOObjectRelease(s); return; }   // GameController reads it (macOS's Xbox driver), or a composite device has no free controller interface
     gip_pad *d = calloc(1, sizeof *d); if (!d) { IOObjectRelease(s); LOG("[RED] Xbox USB pad: cannot allocate its state"); return; }
     const char *kind = gip_mode_kind(modes);
     d->entry = entry; d->vid = gip_int_prop(s, CFSTR("idVendor")); d->pid = gip_int_prop(s, CFSTR("idProduct"));
@@ -251,6 +294,7 @@ static void gippad_start(void) {
     e = getenv("DM_GIP_LOG"); g_gip_log = e && atoi(e);
     e = getenv("DM_XUSB_LOG"); g_xusb_log = e && atoi(e);
     if (!gip_on && !xusb_on) return;
+    static int exit_hook; if (xusb_on && !exit_hook) { exit_hook = 1; atexit(xusb_rumble_exit); }
     g_gip_port = IONotificationPortCreate(kIOMainPortDefault); if (!g_gip_port) return;
     IONotificationPortSetDispatchQueue(g_gip_port, dispatch_get_main_queue());
     int ok = 0;
@@ -261,5 +305,7 @@ static void gippad_start(void) {
     unsigned ff_modes = (gip_on ? GIP_MODE_GIP : 0) | (xusb_on ? GIP_MODE_XUSB : 0) | GIP_MODE_FF;
     if (gip_watch(ff_modes, XUSB_DEV_CLASS, XUSB_DEV_SUBCLASS, XUSB_DEV_PROTOCOL, &g_ff_iter)) ok = 1;
     else LOG("[RED] %s pads: cannot watch vendor-specific USB devices; only GameController controllers are read", gip_mode_kind(ff_modes));
+    // Composite devices (class 0) with an Xbox 360 interface: gip_open() looks at their interfaces before opening anything, so keyboards, audio and hubs are left alone
+    if (xusb_on && gip_watch(GIP_MODE_XUSB | GIP_MODE_COMP, 0, 0, 0, &g_comp_iter)) ok = 1;
     if (!ok) { IONotificationPortDestroy(g_gip_port); g_gip_port = NULL; }
 }

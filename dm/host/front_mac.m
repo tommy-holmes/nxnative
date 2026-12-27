@@ -816,12 +816,33 @@ static void hidpad_detach(hid_pad *d) {   // d is already off g_hidpads
 }
 // Wired Xbox One (GIP) and Xbox 360 (XUSB) pads over USB that macOS has no driver for (pad_gip_mac.h): a player from its connection, as a GameController controller (a GIP/XUSB
 // pad is a gamepad, unlike a raw HID device's GamePad collection), or at its first button press with DM_PAD_PRESS_TO_JOIN. A GIP pad's Xbox button is Home (hq_buttons)
+// A wired Xbox 360 pad over USB (pad_gip_mac.h) rumbles from its player's two motors, which haptics_apple.m hands to a sink with Rumble strength and cutoff applied: the low band
+// drives the pad's heavy motor and the high band its light one, the stronger of the two Joy-Con halves in each. The sink runs on the rumble queue; the USB write is on the main queue.
+static os_unfair_lock g_xusb_rv_lock = OS_UNFAIR_LOCK_INIT;
+static uint8_t g_xusb_rv[DM_PLAYERS][2];
+static void xusb_rumble_apply(int p) {   // main queue
+    uint8_t v[2]; os_unfair_lock_lock(&g_xusb_rv_lock); v[0] = g_xusb_rv[p][0]; v[1] = g_xusb_rv[p][1]; os_unfair_lock_unlock(&g_xusb_rv_lock);
+    for (gip_pad *d = g_gippads; d; d = d->next) if (d->xusb && (g_merge || pad_slot_of(&g_slots, d) == p)) xusb_rumble_set(d, v[0], v[1]);
+}
+static void dm_xusb_rumble(const dm_haptic_state *st) {
+    if (!st || st->player < 0 || st->player >= DM_PLAYERS) return;
+    int p = st->player;
+    float lo = fmaxf(st->motor[0].amplitude_low, st->motor[1].amplitude_low), hi = fmaxf(st->motor[0].amplitude_high, st->motor[1].amplitude_high);
+    os_unfair_lock_lock(&g_xusb_rv_lock); g_xusb_rv[p][0] = pad_xusb_motor(lo); g_xusb_rv[p][1] = pad_xusb_motor(hi); os_unfair_lock_unlock(&g_xusb_rv_lock);
+    dispatch_async(dispatch_get_main_queue(), ^{ xusb_rumble_apply(p); });
+}
+static void gippad_show_player(gip_pad *d, int p) {   // its player's rumble goes to it (merged: the pad last pressed)
+    if (!d->xusb || !d->out) return;
+    if (g_merge) { if (d->st.buttons) merge_rumble_to(dm_xusb_rumble); return; }
+    if (d->sink != p + 1) { d->sink = p + 1; dm_haptics_apple_set_sink(p, dm_xusb_rumble); }   // not to a Core Haptics engine
+}
 static void gippad_read(gip_pad *d) {
     if (!g_in.pad_on) return;
     hq_poll();   // Home and the prompt's A and B come from these pads too
     if (hq_blocks_input(g_hq.phase)) return;
     int p = g_merge ? 0 : pad_slot_of(&g_slots, d);
     if (p < 0 && (!g_press_to_join || !pad_slot_ready(&g_slots, d, d->st.buttons) || (p = pad_join(d, d->name)) < 0)) return;   // DM_PAD_PRESS_TO_JOIN=1: joins at its first button
+    gippad_show_player(d, p);
     if (cp_poll()) return;   // the controller applet's prompt has the controllers
     pad_set(p, d->st.buttons, d->st.s[0], d->st.s[1], d->st.s[2], d->st.s[3]);
 }
@@ -831,15 +852,19 @@ static void gippad_attach(gip_pad *d) {
     if (p < 0) { LOG("controller '%s' (USB) connected: all %d players are taken, not used", d->name, DM_PLAYERS); return; }
     npad_name(p, nb, sizeof nb); LOG("controller '%s' (USB) connected: player %d (npad %s)", d->name, p + 1, nb);
     if (!g_merge) dm_pad_players(pad_slot_mask(&g_slots));
+    gippad_show_player(d, p);
     cp_poll();   // one controller fewer to wait for
 }
 static void gippad_detach(gip_pad *d) {   // d is already off g_gippads
     if (g_merge) {
         LOG("controller '%s' (USB) disconnected", d->name);
+        int rumbles = 0; for (gip_pad *o = g_gippads; o; o = o->next) rumbles |= o->xusb && o->out;
+        if (!rumbles && g_merge_sink == dm_xusb_rumble) merge_rumble_to(NULL);
         if (!merge_pads_left(nil)) dm_pad_set(0, 0, 0, 0, 0);
         return;
     }
     int p = pad_slot_free(&g_slots, d); char nb[16]; if (p < 0) { cp_poll(); return; }   // one that had not joined: one fewer waiting
+    if (d->sink) { d->sink = 0; dm_haptics_apple_set_sink(p, NULL); }
     npad_name(p, nb, sizeof nb); LOG("controller '%s' (USB) disconnected: player %d (npad %s) is free", d->name, p + 1, nb);
     dm_pad_set_player(p, 0, 0, 0, 0, 0);   // nothing stays pressed
     dm_pad_players(pad_slot_mask(&g_slots));
@@ -1149,6 +1174,7 @@ static void pads_reassign(void) {
     }
     jc1_rumble_clear_all(); hidpad_rumble_clear_all();
     for (hid_pad *d = g_hidpads; d; d = d->next) { d->sink = 0; hidpad_lights(d, -1); }
+    for (gip_pad *d = g_gippads; d; d = d->next) { d->sink = 0; xusb_rumble_set(d, 0, 0); }   // re-bound at their next press; nothing keeps running meanwhile
     pad_slots_reset(&g_slots);
     for (GCController *c in GCController.controllers)
         if (c.extendedGamepad && !pad_gc_unread(c) && pad_gc_buttons(c.extendedGamepad)) pad_slot_hold_until_release(&g_slots, (__bridge const void *)c);

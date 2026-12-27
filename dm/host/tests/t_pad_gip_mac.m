@@ -428,7 +428,7 @@ static void reset_env(void) {
     g_players_mask = 0;
     g_press_to_join = g_merge = 0;
     g_cp_polls = g_reads = g_attaches = g_detaches = 0;
-    g_gip_port = NULL; g_gip_iter = 0; g_ff_iter = 0;
+    g_gip_port = NULL; g_gip_iter = 0; g_ff_iter = 0; g_comp_iter = 0;
     unsetenv("DM_XUSB"); unsetenv("DM_GIP_PADS"); unsetenv("DM_XUSB_LOG"); unsetenv("DM_GIP_LOG");
 }
 
@@ -476,7 +476,7 @@ int main(void) {
     advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
 
     CHECK(g_attaches == 2 && g_players_mask == 0x3);
-    CHECK(g_watches.count == 2 && xnode.openCount == 1 && wrecv.openCount == 1 && wrecv_unconf.openCount == 1 && wrecv_unconf.configureCount == 0);
+    CHECK(g_watches.count == 3 && xnode.openCount == 1 && wrecv.openCount == 1 && wrecv_unconf.openCount == 1 && wrecv_unconf.configureCount == 0);
     CHECK(!ms360.hostDevice && !wrecv.hostDevice && !wrecv_unconf.hostDevice);   // claimed & non-pad receivers skipped
     // g_gippads is prepended: GIP watched first, then XUSB watched second, so XUSB is at head and GIP is next
     gip_pad *xpad = g_gippads, *gpad = g_gippads ? g_gippads->next : NULL;
@@ -564,7 +564,7 @@ int main(void) {
     [g_registry addObjectsFromArray:@[pa_node, xnode_co]];
     gippad_start();
     advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
-    CHECK(g_attaches == 2 && g_players_mask == 0x3 && g_watches.count == 2);
+    CHECK(g_attaches == 2 && g_players_mask == 0x3 && g_watches.count == 3);
     CHECK(pa_node.openCount == 1 && xnode_co.openCount == 1);
     gip_pad *xpad_co = g_gippads, *pa_pad = g_gippads ? g_gippads->next : NULL;
     CHECK(pa_pad && xpad_co && pa_pad->xusb == 0 && xpad_co->xusb == 1);
@@ -593,7 +593,7 @@ int main(void) {
     gippad_start();
     advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
     CHECK(g_attaches == 1 && g_gippads && g_gippads->xusb && !g_gippads->next);
-    CHECK(g_watches.count == 1 && pa_node.openCount == 1 && xnode_co.openCount == 1);
+    CHECK(g_watches.count == 2 && pa_node.openCount == 1 && xnode_co.openCount == 1);   // the vendor-specific and the composite watch
 
     // 8. Unconfigured ff/ff/ff GIP pad (interface registers asynchronously after configureWithValue:), unreadable-config ff/ff/ff skip, and interface log gating
     reset_env();
@@ -626,6 +626,52 @@ int main(void) {
         if ([line containsString:@"Quiet Receiver"] && [line containsString:@"no usable"]) saw_quiet_ff_log = YES;
     }
     CHECK(saw_bad_gip_log && !saw_quiet_ff_log);   // ff/47/d0 keeps diagnostic; ff/ff/ff stays quiet unless DM_GIP_LOG / DM_XUSB_LOG is set
+
+    // 9. Composite XUSB pad (a GameSir in XInput mode, 3537:1040: device class 0, ff/5d/01 on interface 0 beside a keyboard HID interface with a driver):
+    // read; a plain composite keyboard, a composite pad whose controller interface has a driver, and DM_XUSB=0 are left alone
+    reset_env();
+    NSUInteger gsoff = 0; NSData *gscfg = make_config(1, 0xff, 0x5d, 0x01, 0x81, 0x01, &gsoff);   // with an interrupt OUT endpoint, as an Xbox 360 pad has for rumble
+    TestUSBNode *gs = make_usb_node("XBOX 360 For Windows", 0x3537, 0x1040, 0, 0, 0, gscfg, gsoff, 0xff, 0x5d, 0x01, YES);
+    TestUSBNode *gs_comp = [TestUSBNode new]; gs_comp.serviceClass = @"AppleUSBHostCompositeDevice"; [gs.children addObject:gs_comp];
+    TestUSBNode *gs_hid = [TestUSBNode new]; gs_hid.entry = g_next_entry++; gs_hid.serviceClass = @"IOUSBHostInterface";
+    gs_hid.props[@"bInterfaceClass"] = @3; gs_hid.props[@"bInterfaceSubClass"] = @1; gs_hid.props[@"bInterfaceProtocol"] = @1;
+    TestUSBNode *gs_hid_drv = [TestUSBNode new]; gs_hid_drv.serviceClass = @"AppleUserUSBHostHIDDevice"; [gs_hid.children addObject:gs_hid_drv];
+    [gs.children addObject:gs_hid];
+    TestUSBNode *kbd = make_usb_node("USB Keyboard", 0x1234, 0x0001, 0, 0, 0, nil, 0, 3, 1, 1, YES);
+    TestUSBNode *kbd_drv = [TestUSBNode new]; kbd_drv.serviceClass = @"AppleUserUSBHostHIDDevice"; [kbd.children[0].children addObject:kbd_drv];
+    TestUSBNode *gs_taken = make_usb_node("Composite Xbox 360 with a driver", 0x3537, 0x1041, 0, 0, 0, xcfg, xoff, 0xff, 0x5d, 0x01, YES);
+    TestUSBNode *gs_taken_drv = [TestUSBNode new]; gs_taken_drv.serviceClass = @"XboxGamepadHID"; [gs_taken.children[0].children addObject:gs_taken_drv];
+    [g_registry addObjectsFromArray:@[gs, kbd, gs_taken]];
+    gippad_start();
+    advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
+    CHECK(g_attaches == 1 && g_gippads && g_gippads->xusb && !g_gippads->next && g_gippads->vid == 0x3537 && g_gippads->pid == 0x1040);
+    CHECK(gs.openCount == 1 && gs.configureCount == 0);   // already configured by macOS: opened, not configured again
+    CHECK(kbd.openCount == 0 && gs_taken.openCount == 0 && !kbd.hostDevice && !gs_taken.hostDevice);
+    BOOL saw_gs_log = NO;
+    for (NSString *line in g_logs) if ([line containsString:@"XBOX 360 For Windows"] && [line containsString:@"Xbox 360, 3537:1040"]) saw_gs_log = YES;
+    CHECK(saw_gs_log);
+    // Rumble: one packet in flight, the newest wanted value after it, nothing when nothing changed, zeros at exit
+    gip_pad *gp = g_gippads; TestUSBPipe *op = pad_out_pipe(gp);
+    CHECK(op && op.pendingHandlers.count == 0);
+    xusb_rumble_set(gp, 200, 50);
+    CHECK(op.pendingHandlers.count == 1 && !memcmp(((NSMutableData *)op.pendingBufs[0]).bytes, (const uint8_t[]){0x00, 0x08, 0x00, 200, 50, 0, 0, 0}, 8));
+    xusb_rumble_set(gp, 10, 10); xusb_rumble_set(gp, 99, 1);
+    CHECK(op.pendingHandlers.count == 1);   // the first is still on its way: nothing queued behind it
+    [op completeNext:kIOReturnSuccess bytes:NULL length:0];
+    CHECK(op.pendingHandlers.count == 1 && !memcmp(((NSMutableData *)op.pendingBufs[0]).bytes, (const uint8_t[]){0x00, 0x08, 0x00, 99, 1, 0, 0, 0}, 8));   // only the latest
+    [op completeNext:kIOReturnSuccess bytes:NULL length:0];
+    xusb_rumble_set(gp, 99, 1);
+    CHECK(op.pendingHandlers.count == 0);   // unchanged: no packet
+    xusb_rumble_exit();
+    CHECK(op.pendingHandlers.count == 1 && !memcmp(((NSMutableData *)op.pendingBufs[0]).bytes, (const uint8_t[]){0x00, 0x08, 0, 0, 0, 0, 0, 0}, 8));
+    [op completeNext:kIOReturnSuccess bytes:NULL length:0];
+    reset_env();
+    setenv("DM_XUSB", "0", 1);
+    gs.openCount = 0;
+    [g_registry addObject:gs];
+    gippad_start();
+    advance_timers((uint64_t)(GIPPAD_WAIT * NSEC_PER_SEC) + 100);
+    CHECK(g_attaches == 0 && gs.openCount == 0);
 
     reset_env();
     printf("t_pad_gip_mac: %d checks, %d failures\n", checks, fails);

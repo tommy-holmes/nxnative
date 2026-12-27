@@ -100,12 +100,26 @@ static void test_filters(void) {
     CHECK(!pad_xusb_interface_ok(0xff, 0x47, 0xd0));
 }
 
+static void test_rumble(void) {
+    uint8_t p[XUSB_RUMBLE_LEN];
+    memset(p, 0xaa, sizeof p); pad_xusb_rumble_packet(p, 200, 17);
+    const uint8_t want[XUSB_RUMBLE_LEN] = {0x00, 0x08, 0x00, 200, 17, 0, 0, 0};
+    CHECK(!memcmp(p, want, sizeof p));
+    pad_xusb_rumble_packet(p, 0, 0);
+    const uint8_t off[XUSB_RUMBLE_LEN] = {0x00, 0x08, 0, 0, 0, 0, 0, 0};
+    CHECK(!memcmp(p, off, sizeof p));
+    CHECK(pad_xusb_motor(0.0f) == 0 && pad_xusb_motor(-1.0f) == 0 && pad_xusb_motor(0.5f) == 128 && pad_xusb_motor(1.0f) == 255 && pad_xusb_motor(7.0f) == 255);
+    CHECK(pad_xusb_motor(0.001f) == 0 || pad_xusb_motor(0.001f) == 1);   // a faint amplitude stays faint, never wraps
+    CHECK(pad_xusb_motor(__builtin_nanf("")) == 0);
+}
+
 int main(void) {
     unsetenv("DM_PAD_LETTERS"); dm_pad_letters_reset();
     test_parse_and_dedup();
     test_buttons();
     test_sticks();
     test_filters();
+    test_rumble();
     printf("t_pad_xusb: %d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

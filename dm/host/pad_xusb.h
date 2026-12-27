@@ -37,6 +37,14 @@ static inline int pad_xusb_interface_ok(int cls, int sub, int pro) {
 static inline void pad_xusb_reset(pad_xusb *x) { memset(x, 0, sizeof *x); }
 static inline float pad_xusb_axis(const uint8_t *p) { int16_t v = (int16_t)(p[0] | p[1] << 8); return v < 0 ? v / 32768.0f : v / 32767.0f; }
 
+// Rumble: an 8-byte packet (0x00, 0x08, 0x00, big, small, 0, 0, 0) on the controller interface's interrupt OUT endpoint. big is the heavy low-frequency motor (left grip), small the light
+// high-frequency one (right grip); each is 0..255 and the pad keeps running them until the next packet, so a quit must send zeros.
+enum { XUSB_RUMBLE_LEN = 8 };
+static inline uint8_t pad_xusb_motor(float amplitude) { return !(amplitude > 0.0f) ? 0 : amplitude >= 1.0f ? 255 : (uint8_t)(amplitude * 255.0f + 0.5f); }
+static inline void pad_xusb_rumble_packet(uint8_t out[XUSB_RUMBLE_LEN], uint8_t big, uint8_t small) {
+    memset(out, 0, XUSB_RUMBLE_LEN); out[1] = XUSB_RUMBLE_LEN; out[3] = big; out[4] = small;
+}
+
 // Decodes one XUSB report. Returns 1 when it is a valid input report whose decoded Switch state changed, 0 otherwise.
 static int pad_xusb_decode(pad_xusb *x, const uint8_t *r, size_t n) {
     if (n < XUSB_REPORT_LEN || r[0] != 0x00 || r[1] != XUSB_REPORT_LEN) return 0;
